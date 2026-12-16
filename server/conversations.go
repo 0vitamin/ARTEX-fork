@@ -807,6 +807,15 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 		return
 	}
+	// reporter 触发 run：把会话 id 绑到本任务下所有 writing 且未绑定的 finding，
+	// 供报告超时看门狗精确取消（合并触发时一个会话写多份报告，取消一处全停）。
+	if item.agentKey == "reporter" && item.taskID > 0 {
+		if n, e := pg.BindReportSession(item.taskID, c.ID); e != nil {
+			log.Printf("[report-state] bind session %d for task %d failed: %v", c.ID, item.taskID, e)
+		} else if n > 0 {
+			log.Printf("[report-state] bound reporter session %d to %d writing finding(s)", c.ID, n)
+		}
+	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)

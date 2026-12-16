@@ -109,11 +109,20 @@ const delivery: Record<string, StatusMeta> = {
   skipped: { label: "已跳过", tone: "neutral" },
 };
 
+// 前置评判置信标签（AI 证据评估，非定论；作者=validator）。
+const confidence: Record<string, StatusMeta> = {
+  sufficient: { label: "证据充分", tone: "green" },
+  questionable: { label: "存疑·待复核", tone: "amber" },
+  low: { label: "低置信·强烈复核", tone: "red" },
+  likely_false: { label: "疑似误报", tone: "rose" },
+};
+
 const maps = {
   intent,
   task,
   severity,
   finding,
+  confidence,
   engine,
   goal,
   audit,

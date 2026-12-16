@@ -76,6 +76,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolSearchWorkerTraces(),
 		s.toolGetTaskNodeDetail(),
 		s.toolUpdateFindingReport(),
+		s.toolRecordFindingVerdict(),
 		s.toolGetFindingTraffic(),
 		s.toolBindFindingTraffic(),
 	}
@@ -449,7 +450,62 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if n == 0 {
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
 			}
+			// 报告写成功 → 生命周期 done（独立于 triage 状态）。
+			if err := s.m.pg.MarkReportDoneByNodeID(nodeID); err != nil {
+				log.Printf("[report-state] mark done by node %d failed: %v", nodeID, err)
+			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
+		})
+}
+
+// toolRecordFindingVerdict 是前置评判 Agent 的唯一写回工具。
+// 它写置信评估（score/label/note）并按结论推进处置状态，但绝不改 severity、
+// 绝不判误报——误报的最终裁决永远留给用户。触发报告撰写也挂在它上面：
+// 评判完成（写回成功）后才唤起 reporter，实现"验证通过才写报告"。
+func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
+	return wrTool("record_finding_verdict",
+		"前置评判 Agent 对漏洞做独立复现与证据链复核后，用本工具写回置信评估。finding_id 用 report_finding JSON 里返回的独立漏洞记录 ID。score 0~1：1.0=证据充分可稳定复现(sufficient)；0.4~0.7=部分证据/无法复现/结果不稳定(questionable)；0.1~0.3=证据矛盾/仅特征匹配(low)；0.0=反向证据证明不存在(likely_false)。本工具不改漏洞原始等级，也不判误报——只给置信建议，最终裁决由用户在页面完成。",
+		objSchema(map[string]any{
+			"finding_id": strParam("独立漏洞记录 ID（report_finding 返回 JSON 的 finding_id）"),
+			"score":      map[string]any{"type": "number", "description": "置信系数 0~1"},
+			"label":      map[string]any{"type": "string", "enum": []string{"sufficient", "questionable", "low", "likely_false"}, "description": "置信标签"},
+			"note":       strParam("证据复核说明：复现步骤、实际观察、与原证据的差异及结论依据（Markdown）"),
+		}, "finding_id", "score", "label"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID json.RawMessage `json:"finding_id"`
+				Score     float64         `json:"score"`
+				Label     string          `json:"label"`
+				Note      string          `json:"note"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id := parseProfileID(a.FindingID)
+			if id <= 0 {
+				return actool.Errorf("finding_id 无效"), nil
+			}
+			if !db.ValidConfidenceLabel(a.Label) {
+				return actool.Errorf("label 必须是 sufficient/questionable/low/likely_false 之一"), nil
+			}
+			written, err := s.m.pg.RecordFindingVerdict(ctx, id, a.Score, a.Label, a.Note)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if !written {
+				return actool.Text(fmt.Sprintf("finding %d 已有评判记录，跳过重复写回（幂等）", id)), nil
+			}
+			nodeID, taskID, nerr := s.m.pg.FindingNodeInfo(id)
+			if nerr != nil {
+				return actool.Text(fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（但反查 node_id 失败，报告可能无法生成：%v）", id, a.Score, a.Label, nerr)), nil
+			}
+			// 评判写回成功 → 报告生命周期进入 writing（草稿从现在起计时，超时看门狗接管）。
+			// session_key 先留空，reporter 会话起来后由 B2 的接线回填以便取消。
+			if _, ew := s.m.pg.StartReportWriting(id, ""); ew != nil {
+				log.Printf("[report-state] mark writing for finding %d failed: %v", id, ew)
+			}
+			return actool.Text(fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
+				id, a.Score, a.Label, nodeID, taskID, id)), nil
 		})
 }
 
@@ -501,6 +557,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
+	s.upgradeReporterTriggerToVerdict() // 老库补迁移:reporter 触发器 report_finding → record_finding_verdict(一次性)
+	s.seedValidatorAgent()            // 预置「漏洞评判」agent + report_finding 触发器(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
@@ -699,6 +757,95 @@ const reporterToolCallMessage = "上面刚有一个漏洞被 report_finding 登�
 const reporterToolCallMessageV1 = "上面刚有一个漏洞被 report_finding 登记。请从触发上下文里取出 finding_id" +
 	"（工具返回 \"finding recorded: <id>\" 里的数字）与任务 id，按你的职责撰写该漏洞的详细报告，" +
 	"最后调用 update_finding_report(finding_id, report) 保存。"
+
+// reporterVerdictToolCallMessage 是报告触发链改造后的新文案：
+// reporter 不再由 report_finding 触发，而由前置评判的 record_finding_verdict 触发，
+// 实现"先评判复核、后写报告"。返回里带 finding_node_id 供写报告用。
+const reporterVerdictToolCallMessage = "上面刚有一个漏洞通过前置评判(validator)的独立复核，record_finding_verdict 已写回置信评估。请读取返回文本里的 finding_node_id（探索节点 ID，用于写报告）与独立 finding_id（用于读流量），" +
+	"先用 get_finding_traffic(finding_id) 读取当前证据清单及其 version（空清单是正常情况，照常写报告）；" +
+	"若运行指引启用自动绑定，在读取前先核实并关联本次漏洞的流量。节点详情使用 finding_node_id。" +
+	"最后调用 update_finding_report(finding_id=finding_node_id, report, evidence_version=实际读取版本) 保存，" +
+	"evidence_version 必须传，否则报告会被永久标记为待更新。不要混用两种编号。" +
+	"报告头部请标注评判置信（score/label），若置信偏低(questionable/low/likely_false)在报告中注明「需要人工复核」，不要自行改等级或判误报。"
+
+// validatorToolCallMessage 是前置评判 agent 的触发文案：report_finding 一登记即唤起它做独立复核。
+const validatorToolCallMessage = "上面刚有一个漏洞被 report_finding 登记。请读取返回 JSON 的 finding_id（独立漏洞记录 ID）与探索节点 node_id，按你的职责做独立复现与证据链复核，" +
+	"然后调用 record_finding_verdict(finding_id, score, label, note) 写回置信评估。不改等级、不判误报、不写报告。"
+
+// upgradeReporterTriggerToVerdict 把老库里 reporter 的触发器从 report_finding
+// 迁到 record_finding_verdict（先评判后写报告）。只迁移仍是默认文案的记录，
+// 用户自定义过的触发消息保持原样。一次性(settings flag 守卫)。
+func (s *Server) upgradeReporterTriggerToVerdict() {
+	const flag = "reporter_trigger_verdict_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	triggers, err := s.m.pg.ListTriggersFor("reporter")
+	if err != nil {
+		log.Printf("[validator] 读取 reporter 触发器失败: %v", err)
+		return
+	}
+	for _, t := range triggers {
+		if !t.OnToolCall || len(t.ToolNames) != 1 || t.ToolNames[0] != "report_finding" {
+			continue
+		}
+		// 只迁移仍是旧默认文案的；用户改过的不碰。
+		if t.ToolCallMessage != reporterToolCallMessage && t.ToolCallMessage != reporterToolCallMessageV1 {
+			continue
+		}
+		t.ToolNames = []string{"record_finding_verdict"}
+		t.ToolCallMessage = reporterVerdictToolCallMessage
+		if err := s.m.pg.UpdateTrigger(t); err != nil {
+			log.Printf("[validator] 迁移 reporter 触发器失败: %v", err)
+			return
+		}
+		log.Printf("[validator] reporter 触发器已从 report_finding 迁到 record_finding_verdict")
+	}
+}
+
+// seedValidatorAgent 预置「漏洞评判」agent(validator)：report_finding 一登记即触发，
+// 做独立复现 + 证据链复核并写回置信。一次性(settings flag 守卫)；用户删后不重建。
+func (s *Server) seedValidatorAgent() {
+	const flag = "validator_agent_seed_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 只尝试一次
+	if exist, _ := s.m.pg.GetAgentByKey("validator"); exist != nil {
+		return // key 被占用——不覆盖
+	}
+	a, err := s.m.pg.CreateAgent("validator", "漏洞评判",
+		"漏洞前置评判：发现漏洞后先做独立复现与证据链复核，输出置信评估，不改等级、不判误报、不写报告。")
+	if err != nil {
+		log.Printf("[validator] 创建 agent 失败: %v", err)
+		return
+	}
+	if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ValidatorDefaultPrompt); err != nil {
+		log.Printf("[validator] seed prompt 失败: %v", err)
+	}
+	// 同 reporter：parallel + none，一漏洞一评判，并发跑。
+	if err := s.m.pg.SetAgentTriggerBehavior("validator", "parallel", "none", 5); err != nil {
+		log.Printf("[validator] 设置触发运行策略失败: %v", err)
+	}
+	if err := s.m.pg.AddAgentToToolBinding("validator", []string{
+		"record_finding_verdict", "get_task_node_detail", "list_task_findings",
+		"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
+		"get_task_graph", "get_finding_traffic",
+	}); err != nil {
+		log.Printf("[validator] 绑定工具失败: %v", err)
+	}
+	if _, err := s.m.pg.CreateTrigger(&db.AgentTrigger{
+		AgentKey:        "validator",
+		Enabled:         true,
+		OnToolCall:      true,
+		ToolNames:       []string{"report_finding"},
+		ToolCallMessage: validatorToolCallMessage,
+	}); err != nil {
+		log.Printf("[validator] 创建触发器失败: %v", err)
+	}
+	log.Printf("[validator] 已预置「漏洞评判」agent + report_finding 触发器")
+}
 
 // upgradeReporterTriggerMessage 把老库里仍是默认文案的 reporter 触发消息刷成新版本。
 // seedReporterAgent 受 reporter_agent_seed_v1 守卫且只在新建 agent 时写触发器，所以

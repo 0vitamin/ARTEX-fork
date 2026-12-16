@@ -111,6 +111,13 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil {
 		return nil, nil, false, err
 	}
+	// 复测发起即把漏洞置为「处理中」，让 agent 避开该漏洞去找别的，
+	// 直到用户结案(confirmed/resolved/fixed)或裁决为否定状态。
+	// 走 SetFindingStatusTx 保证推送与幂等。并发重复点击走上面的 dedup 分支，
+	// 不会二次改状态；重新发起复测则允许从任意状态回到 in_progress。
+	if _, _, _, _, err := SetFindingStatusTx(ctx, tx, findingID, FindingInProgress); err != nil {
+		return nil, nil, false, err
+	}
 	msg := r.InitialMessage()
 	_, err = tx.ExecContext(ctx, `INSERT INTO conversation_activities(conversation_id,worker,kind,summary,detail) VALUES ($1,$2,'user',$3,$4)`,
 		c.ID, FindingRetestAgentKey, fmt.Sprintf("请复测漏洞 #%d", findingID), msg)
@@ -236,7 +243,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if err != nil {
 		return err
 	}
-	if finalStatus == "completed" && verdict == "fixed" {
+	if finalStatus == "completed" && (verdict == "fixed" || verdict == "reproduced") {
 		// 走带通知的版本，与人工在详情页改状态共用同一套语义。
 		//
 		// 此前这里是裸的 UPDATE：复测判「已修复」时状态确实变了，但配了
@@ -246,7 +253,14 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		// 用 context.Background()：本函数整条都是无 ctx 的旧风格（d.Begin()/
 		// tx.QueryRow/tx.Exec），没有可传递的取消信号，硬加一个 ctx 参数会
 		// 牵动 server 侧调用点与多处测试，超出本次改动的范围。
-		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
+		//
+		// 二开：reproduced(复现成功) → confirmed（已确认，结案）；
+		// fixed(复测确认已修复) → fixed。两者都结案，agent 不再跟进。
+		newStatus := FindingFixed
+		if verdict == "reproduced" {
+			newStatus = FindingConfirmed
+		}
+		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, newStatus); err != nil {
 			return err
 		}
 	}

@@ -499,6 +499,13 @@ export interface Finding {
   name?: string; // 漏洞名称;为空时展示回退到 vulnclass
   severity: Severity;
   status: FindingStatus;
+  // 前置评判(Agent)置信评估：与 severity/status 正交。作者=validator，消费者=报告/人工复核门禁。
+  confidence_score?: number;
+  confidence_label?: string;
+  confidence_note?: string;
+  // 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
+  report_state?: string;
+  report_started_at?: string;
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
@@ -544,6 +551,15 @@ export interface FindingGroupsPage {
 export interface FindingDeepenResponse {
   task_id: string;
   intent_id: string;
+  state: IntentState;
+  queued: boolean;
+}
+
+// 组合拳：同任务内多个漏洞共同派生一个深入意图。
+export interface FindingComboDeepenResponse {
+  task_id: string;
+  intent_id: string;
+  linked_count: number;
   state: IntentState;
   queued: boolean;
 }

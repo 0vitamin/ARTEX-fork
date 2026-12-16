@@ -315,9 +315,16 @@ type FindingDTO struct {
 	Name      string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
 	Severity  string `json:"severity"`       // critical | high | medium | low
 	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	// 前置评判(Agent)置信评估：与 severity/status 正交，severity 永不被覆盖。
+	ConfidenceScore float64 `json:"confidence_score"`
+	ConfidenceLabel string  `json:"confidence_label"` // sufficient | questionable | low | likely_false
+	ConfidenceNote  string  `json:"confidence_note"`
+	// 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
+	ReportState     string `json:"report_state,omitempty"`
+	ReportStartedAt string `json:"report_started_at,omitempty"`
+	Summary         string `json:"summary"`
+	Evidence        string `json:"evidence"`
+	Report          string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -448,14 +455,21 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
-		VulnClass: f.VulnClass,
-		Name:      f.Name,
-		Severity:  f.Severity,
-		Status:    status,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		VulnClass:       f.VulnClass,
+		Name:            f.Name,
+		Severity:        f.Severity,
+		Status:          status,
+		Summary:         f.Summary,
+		Evidence:        f.Evidence,
+		Report:          f.Report,
+		TS:              rfc3339(f.CreatedAt),
+		ConfidenceScore: f.ConfidenceScore,
+		ConfidenceLabel: f.ConfidenceLabel,
+		ConfidenceNote:  f.ConfidenceNote,
+		ReportState:     f.ReportState,
+	}
+	if f.ReportStartedAt != nil {
+		d.ReportStartedAt = rfc3339(*f.ReportStartedAt)
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {

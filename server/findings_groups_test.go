@@ -341,3 +341,108 @@ func TestDeepenAdmissionFailureDiscardsFollowUpIntent(t *testing.T) {
 		t.Fatalf("failed admission left an orphan audit: before=%d after=%d", activitiesBefore, activitiesAfter)
 	}
 }
+
+func TestComboDeepenSameTaskAndRejectsCrossTask(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("combo same task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	defer m.pg.DeleteTask(taskID)
+	other, err := m.CreateTask("combo other task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, _ := strconv.ParseInt(other.ID, 10, 64)
+	defer m.pg.DeleteTask(otherID)
+
+	makeFinding := func(st *db.ExplorationStore, ownerID int64) int64 {
+		nid, e := st.AddNode(db.KindFinding, map[string]any{"summary": "combo"}, 5, "confirmed", "worker", nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		fid, e := m.pg.AddFinding(ownerID, nid, "test", "combo", db.SeverityHigh, "combo", "", "worker", nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return fid
+	}
+	f1 := makeFinding(task.Store, taskID)
+	f2 := makeFinding(task.Store, taskID)
+	f3 := makeFinding(task.Store, taskID)
+	foreign := makeFinding(other.Store, otherID)
+	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
+
+	comboReq := func(ids []int64) *http.Request {
+		payload, _ := json.Marshal(map[string]any{"finding_ids": ids, "description": "三个漏洞交叉利用"})
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/findings/combo-deepen", bytes.NewReader(payload))
+		req.SetPathValue("id", task.ID)
+		return req
+	}
+
+	// cross-task mix must be rejected at the same-task gate, with NO graph residue
+	var nodesBefore int
+	m.pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1`, task.Store.ID()).Scan(&nodesBefore)
+	rec := httptest.NewRecorder()
+	s.comboDeepen(rec, comboReq([]int64{f1, foreign}))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("cross-task combo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var nodesAfter int
+	m.pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1`, task.Store.ID()).Scan(&nodesAfter)
+	if nodesAfter != nodesBefore {
+		t.Fatalf("cross-task combo left residue: nodes %d->%d", nodesBefore, nodesAfter)
+	}
+
+	// same-task combo succeeds: one intent, linked_count=3, task revived
+	rec = httptest.NewRecorder()
+	s.comboDeepen(rec, comboReq([]int64{f1, f2, f3}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-task combo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		TaskID      string `json:"task_id"`
+		IntentID    string `json:"intent_id"`
+		LinkedCount int    `json:"linked_count"`
+		State       string `json:"state"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	intentID, _ := strconv.ParseInt(resp.IntentID, 10, 64)
+	if resp.TaskID != task.ID || resp.LinkedCount != 3 || intentID <= 0 || resp.State != "open" {
+		t.Fatalf("combo response: %+v", resp)
+	}
+	intent, err := task.Store.GetNode(intentID)
+	if err != nil || intent == nil || intent.Priority != 10 || intent.Origin != "human" {
+		t.Fatalf("combo intent: %+v err=%v", intent, err)
+	}
+	var edges int
+	m.pg.QueryRow(`SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1 AND rel=$2 AND dst_id=$3`,
+		task.Store.ID(), "derived_from", intentID).Scan(&edges)
+	if edges != 3 {
+		t.Fatalf("combo edges=%d want 3", edges)
+	}
+	if task.Status != "running" {
+		t.Fatalf("combo did not revive task: status=%s", task.Status)
+	}
+
+	// single finding rejected
+	rec = httptest.NewRecorder()
+	s.comboDeepen(rec, comboReq([]int64{f1}))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("single combo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

@@ -23,6 +23,18 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		var p map[string]any
 		_ = json.Unmarshal(n.Payload, &p)
 		m := map[string]any{"id": n.ID, "summary": p["summary"], "state": n.State}
+		// 组合拳意图：同一任务内多个已确认漏洞交叉派生的深入意图。标注出来让
+		// planner 知道这是一次多漏洞组合利用，规划时需综合 source_finding_ids 的线索，
+		// 而不是把它当作单个漏洞的普通深挖。
+		if combo, _ := p["combo"].(bool); combo {
+			m["combo"] = true
+			if ids, ok := p["source_finding_ids"]; ok && ids != nil {
+				m["source_finding_ids"] = ids
+			}
+			if ids, ok := p["source_finding_node_ids"]; ok && ids != nil {
+				m["source_finding_node_ids"] = ids
+			}
+		}
 		if n.Inherited {
 			m["source_task_id"] = n.SourceTaskID
 			m["inherited"] = true
@@ -450,10 +462,23 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
 	const findingListCap = 10
+	// 二开：把漏洞处置状态(triage_status)与前置评判置信 graft 到探索节点的
+	// finding_list 上——agent 此前只能看到探索图 node.state(confirmed/dismissed)，
+	// 看不到独立 finding 的处置状态。零成本复用 FindingMetaByNodeID（同一份数据
+	// 前端详情页也在用），让 planner/worker 能按状态分流。
+	var findingMeta map[int64]db.FindingMeta
+	if t.as != nil {
+		findingMeta, _ = t.as.FindingMetaByNodeID(t.taskID)
+	}
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
 		if len(findingList) >= findingListCap {
 			break
+		}
+		// 代码层门禁：in_progress/已结案的漏洞不进 agent 的 finding_list——
+		// 从源头避免 agent 继续跟进/复测这些漏洞。4 种否定裁决保留(深挖线索)。
+		if meta, ok := findingMeta[n.ID]; ok && db.IsAgentSkipStatus(meta.Status) {
+			continue
 		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
@@ -461,9 +486,39 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
-		findingList = append(findingList, m)
+		if meta, ok := findingMeta[n.ID]; ok {
+			m["triage_status"] = meta.Status       // 处置状态(pending/in_progress/...)
+			m["finding_id"] = meta.ID              // 独立漏洞记录 ID
+			if meta.ConfidenceLabel != "" {
+				m["confidence"] = map[string]any{"score": meta.ConfidenceScore, "label": meta.ConfidenceLabel}
+			}
+		}
+	findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
+	// 状态分流规则：代码固定注入，每轮随态势给 planner，不依赖可编辑提示词
+	// （用户改过 planner 提示词的老库也能拿到，确保"避开/结案/深挖"行为一致）。
+	out["triage_policy"] = "漏洞处置状态分流：finding_list 只列 pending 与 4 种否定裁决(误报/重复/忽略/风险接受)。" +
+		"① triage_status=in_progress 或 confirmed/resolved/fixed 的漏洞已从列表剔除——不要回头跟进它们，去找别的方向；" +
+		"② 4 种否定裁决是人工判断的深挖线索(权重 误报<重复<忽略<风险接受)，沿血缘从上游事实/意图继续挖新方向，但不要在原漏洞上重复操作；" +
+		"③ 每条 finding 的 confidence(score/label) 是 AI 证据评估、非定论：score 低(questionable/low/likely_false)只提示人工复核，不要据此改等级或判误报。" +
+		"④ intent 带 combo=true 的是人工提交的组合拳意图：它由同一任务内多个已确认漏洞共同派生(source_finding_ids)，规划时综合这些漏洞的线索找交叉利用/联动路径，不要退化成单漏洞深挖。"
+	// 权重线索：实时计算人工否定裁决的深挖方向，沿血缘给出上游意图。
+	// 只由人工裁决驱动，AI 置信不进权重。失败不阻断概览（best-effort）。
+	if leads, lerr := t.ts.NegativeFindingLeads(); lerr == nil && len(leads) > 0 {
+		wl := make([]map[string]any, 0, len(leads))
+		for _, l := range leads {
+			item := map[string]any{
+				"finding_id": l.FindingID, "finding_node_id": l.FindingNodeID,
+				"status": l.Status, "weight": l.Weight, "summary": l.Summary,
+			}
+			if l.UpstreamIntent > 0 {
+				item["upstream_intent"] = l.UpstreamIntent
+			}
+			wl = append(wl, item)
+		}
+		out["weight_leads"] = wl // 已按 weight 降序(风险接受>忽略>重复>误报)
+	}
 	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
@@ -888,6 +943,13 @@ func compactFinding(n *db.Node) map[string]any {
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
+	}
+	// 二开：漏洞处置状态（与探索节点 state 分离）与置信，供 agent 按状态分流。
+	if n.TriageStatus != "" {
+		m["triage_status"] = n.TriageStatus
+	}
+	if n.ConfidenceLabel != "" {
+		m["confidence"] = map[string]any{"score": n.ConfidenceScore, "label": n.ConfidenceLabel}
 	}
 	if vc, ok := p["vulnclass"]; ok && vc != nil && vc != "" {
 		m["vulnclass"] = vc

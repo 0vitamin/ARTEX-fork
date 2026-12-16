@@ -20,20 +20,28 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 
-	ID              int64
-	TaskID          *int64
-	NodeID          *int64
-	VulnClass       string
-	Name            string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
-	Severity        string
-	Summary         string
-	Evidence        string
-	Worker          string
-	AssetIDs        []int64
-	Status          string
-	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
-	CreatedAt       time.Time
-	TaskDescription string // populated via LEFT JOIN on tasks
+	ID        int64
+	TaskID    *int64
+	NodeID    *int64
+	VulnClass string
+	Name      string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
+	Severity  string
+	Summary   string
+	Evidence  string
+	Worker    string
+	AssetIDs  []int64
+	Status    string
+	Report    string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	// 前置评判(Agent)置信评估：与 Severity/Status 正交，原始等级永不被覆盖。
+	ConfidenceScore float64
+	ConfidenceLabel string
+	ConfidenceNote  string
+	// 报告撰写生命周期状态(独立于 Status)：none/writing/paused/done。
+	ReportState      string
+	ReportStartedAt  *time.Time
+	ReportSessionKey string
+	CreatedAt        time.Time
+	TaskDescription  string // populated via LEFT JOIN on tasks
 }
 
 // Finding triage states (findings.status).
@@ -49,11 +57,94 @@ const (
 	FindingRiskAccepted  = "risk_accepted"  // 风险接受
 )
 
+// Finding report writing states (findings.report_state). 独立于 triage status，
+// 只跟踪 reporter 写报告这一步的生命周期。
+const (
+	ReportNone    = "none"    // 未开始
+	ReportWriting = "writing" // 撰写中(reporter 已触发)
+	ReportPaused  = "paused"  // 超时暂停(看门狗置,等待手动恢复)
+	ReportDone    = "done"    // 已完成
+)
+
+// ValidReportState reports whether s is a known report lifecycle state.
+func ValidReportState(s string) bool {
+	switch s {
+	case ReportNone, ReportWriting, ReportPaused, ReportDone:
+		return true
+	}
+	return false
+}
+
 // ValidFindingStatus reports whether s is a known triage state.
 func ValidFindingStatus(s string) bool {
 	switch s {
 	case FindingPending, FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed,
 		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted:
+		return true
+	}
+	return false
+}
+
+// IsTerminalFindingStatus 表示漏洞已结案：agent 不再对它做跟进/复测/评判。
+// 含三类正面结案(confirmed/resolved/fixed)与四类人工否定裁决
+// (false_positive/ignored/duplicate/risk_accepted)——后者虽作为深挖线索，
+// 但作为"这个漏洞"已经结案，只是线索沿血缘传到别处继续挖。
+func IsTerminalFindingStatus(s string) bool {
+	switch s {
+	case FindingConfirmed, FindingResolved, FindingFixed,
+		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted:
+		return true
+	}
+	return false
+}
+
+// FindingStatusWeight 把人工否定裁决映射为深挖线索权重（越大越优先）。
+// 只由人工裁决状态驱动——AI 置信不进权重，避免 LLM 猜测主导深挖优先级。
+// 非否定状态返回 0（不产生线索）。
+func FindingStatusWeight(s string) int {
+	switch s {
+	case FindingFalsePositive:
+		return 1
+	case FindingDuplicate:
+		return 2
+	case FindingIgnored:
+		return 3
+	case FindingRiskAccepted:
+		return 4
+	}
+	return 0
+}
+
+// IsAgentSkipStatus 表示 agent 不该再对该漏洞做跟进操作：
+//   - in_progress：用户/复测正在处理中，避开去找别的漏洞
+//   - confirmed/resolved/fixed：已结案，不再在原漏洞上操作
+//
+// 注意：4 种否定裁决(false_positive/duplicate/ignored/risk_accepted)【不】在此列——
+// 用户要求这些作为深挖线索继续挖，它们沿血缘传播(见 M4 weight_leads)，
+// 所以保留在 finding_list 里，只是 triage_status 标注清楚让 planner 按线索处理。
+func IsAgentSkipStatus(s string) bool {
+	switch s {
+	case FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed:
+		return true
+	}
+	return false
+}
+
+// IsNegativeFindingStatus 表示人工否定裁决状态（深挖线索来源）。
+func IsNegativeFindingStatus(s string) bool { return FindingStatusWeight(s) > 0 }
+
+// Confidence labels written by the validator agent. score 0~1, label is one of these.
+const (
+	ConfidenceSufficient   = "sufficient"   // 证据充分·通过 (score 1.0)
+	ConfidenceQuestionable = "questionable" // 存疑·待复核 (score 0.4~0.7)
+	ConfidenceLow          = "low"          // 低置信·强烈复核 (score 0.1~0.3)
+	ConfidenceLikelyFalse  = "likely_false" // 疑似误报 (score 0.0)
+)
+
+// ValidConfidenceLabel reports whether s is a known confidence label.
+func ValidConfidenceLabel(s string) bool {
+	switch s {
+	case ConfidenceSufficient, ConfidenceQuestionable, ConfidenceLow, ConfidenceLikelyFalse:
 		return true
 	}
 	return false
@@ -105,6 +196,8 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
+	       COALESCE(f.confidence_score, 1.0), COALESCE(f.confidence_label, 'sufficient'), COALESCE(f.confidence_note, ''),
+	       COALESCE(f.report_state, 'none'), f.report_started_at, COALESCE(f.report_session_key, ''),
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
 // scanFindings materializes rows selected via findingSelectCols.
@@ -118,7 +211,9 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
+			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -465,6 +560,167 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 	return intentID, audit, nil
 }
 
+// FindingsByIDs returns findings with the given ids from the standalone
+// findings table. Unknown ids are simply absent from the result.
+func (d *DB) FindingsByIDs(ids []int64) ([]*DBFinding, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := d.Query(`SELECT `+findingSelectCols+`
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE f.id = ANY($1::bigint[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
+// AddComboFollowUpIntent atomically creates one priority-10 human intent from
+// several finding nodes that all live in THIS exploration/task, copies the
+// union of their asset anchors, records one finding --derived_from--> intent
+// lineage edge per source finding, and persists one audit activity.
+//
+// Every finding must resolve to a live finding node inside this exploration.
+// Any missing / foreign (other-task) node fails the whole transaction with
+// ErrFindingOriginUnavailable — no asset leap across tasks is possible.
+func (s *ExplorationStore) AddComboFollowUpIntent(findingIDs []int64, description string, audit Activity) (int64, Activity, error) {
+	// de-dupe, preserve first-seen order (avoids duplicate-edge PK conflicts)
+	seen := make(map[int64]bool, len(findingIDs))
+	ids := make([]int64, 0, len(findingIDs))
+	for _, id := range findingIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) < 2 {
+		return 0, Activity{}, ErrFindingOriginUnavailable
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	defer tx.Rollback()
+
+	// Resolve each finding to its live finding node in THIS exploration.
+	rows, err := tx.Query(`SELECT f.id, n.id
+		FROM findings f
+		JOIN tasks t ON t.id=f.task_id
+		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
+		WHERE f.id = ANY($1::bigint[]) AND t.exploration_id=$2 AND n.kind='finding'
+		FOR SHARE OF f, t, n`, ids, s.expID)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	nodeByFinding := make(map[int64]int64, len(ids))
+	for rows.Next() {
+		var fid, nid int64
+		if err := rows.Scan(&fid, &nid); err != nil {
+			rows.Close()
+			return 0, Activity{}, err
+		}
+		nodeByFinding[fid] = nid
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, Activity{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, Activity{}, err
+	}
+	if len(nodeByFinding) != len(ids) {
+		return 0, Activity{}, ErrFindingOriginUnavailable
+	}
+
+	sourceFindingIDs := make([]int64, 0, len(ids))
+	sourceNodeIDs := make([]int64, 0, len(ids))
+	for _, fid := range ids {
+		sourceFindingIDs = append(sourceFindingIDs, fid)
+		sourceNodeIDs = append(sourceNodeIDs, nodeByFinding[fid])
+	}
+
+	// union of asset anchors across all source nodes
+	anchorRows, err := tx.Query(`SELECT DISTINCT asset_id FROM exploration_anchors
+		WHERE node_id = ANY($1::bigint[]) ORDER BY asset_id`, sourceNodeIDs)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	anchors := []int64{}
+	for anchorRows.Next() {
+		var assetID int64
+		if err := anchorRows.Scan(&assetID); err != nil {
+			anchorRows.Close()
+			return 0, Activity{}, err
+		}
+		anchors = append(anchors, assetID)
+	}
+	if err := anchorRows.Err(); err != nil {
+		anchorRows.Close()
+		return 0, Activity{}, err
+	}
+	if err := anchorRows.Close(); err != nil {
+		return 0, Activity{}, err
+	}
+
+	payload := map[string]any{
+		"summary":                 description,
+		"combo":                   true,
+		"source_finding_ids":      sourceFindingIDs,
+		"source_finding_node_ids": sourceNodeIDs,
+	}
+	if len(anchors) > 0 {
+		payload["asset_ids"] = anchors
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	var intentID int64
+	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
+		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
+		return 0, Activity{}, err
+	}
+	for _, assetID := range anchors {
+		if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
+			VALUES ($1,$2) ON CONFLICT DO NOTHING`, intentID, assetID); err != nil {
+			return 0, Activity{}, err
+		}
+	}
+	for _, nodeID := range sourceNodeIDs {
+		if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+			VALUES ($1,$2,$3,$4)`, s.expID, nodeID, RelDerivedFrom, intentID); err != nil {
+			return 0, Activity{}, err
+		}
+	}
+
+	audit.NodeID = &intentID
+	if summary := strings.TrimSpace(audit.Summary); summary != "" {
+		audit.Summary = fmt.Sprintf("%s #%d", summary, intentID)
+	} else {
+		audit.Summary = ""
+	}
+	metadata := audit.Metadata
+	if len(metadata) == 0 {
+		metadata = json.RawMessage(`{}`)
+	}
+	if err := tx.QueryRow(`
+INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14)
+RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8Clean(audit.Kind), utf8Clean(audit.Tool), utf8Clean(audit.ToolUseID), audit.IsError,
+		utf8Clean(audit.Summary), utf8Clean(audit.Detail), metadata, audit.InputTokens, audit.OutputTokens, audit.CacheReadTokens, audit.CacheWriteTokens).
+		Scan(&audit.ID, &audit.CreatedAt); err != nil {
+		return 0, Activity{}, err
+	}
+	audit.Metadata = metadata
+	if err := tx.Commit(); err != nil {
+		return 0, Activity{}, err
+	}
+	return intentID, audit, nil
+}
+
 // ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
 // report 字段、不分页。ids 非空时按这批 finding id 精确导出(勾选导出),忽略
 // filter;ids 为空时按 filter 导出(导出当前筛选/全部)。结果按严重等级降序、
@@ -511,7 +767,9 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
+			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -639,7 +897,9 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
+		&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+		&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -702,6 +962,82 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	return res.RowsAffected()
 }
 
+// RecordFindingConfidenceError 表示前置评判的置信写回违反约束（分数越界/标签非法/重复写回）。
+var RecordFindingConfidenceError = errors.New("invalid finding confidence")
+
+// FindingConfidence 是前置评判 Agent 对某漏洞的证据充分度评估。
+type FindingConfidence struct {
+	Score float64
+	Label string
+	Note  string
+}
+
+// RecordFindingConfidenceTx 在调用方事务内写回漏洞的前置评判置信评估。
+// 语义：
+//   - severity（原始等级）、status（处置状态）都不由本函数改；status 的推进由调用方
+//     显式通过 SetFindingStatusTx 完成，保持"字段作者分明"。
+//   - 幂等：confidence_label 已非默认 'sufficient' 时拒绝覆盖（一次评判只写一次），
+//     返回 (false, nil) 让调用方识别为重复写回而非错误。
+//   - score 必须在 [0,1]，label 必须是四档之一。
+func RecordFindingConfidenceTx(ctx context.Context, tx *sql.Tx, id int64, score float64, label, note string) (bool, error) {
+	if score < 0 || score > 1 || !ValidConfidenceLabel(label) {
+		return false, RecordFindingConfidenceError
+	}
+	var curLabel, curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT confidence_label, COALESCE(status,'pending') FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&curLabel, &curStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	// 代码层门禁：已结案/已裁决的漏洞不再接受评判写回。
+	// 避免 validator 在用户裁决后又把置信改掉——裁决优先于 AI 评估。
+	if IsTerminalFindingStatus(curStatus) {
+		return false, nil
+	}
+	// 幂等：任何非空 label 都算已评判过（含 sufficient），一次评判只写一次。
+	if curLabel != "" {
+		return false, nil // 已评判过，幂等跳过
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET confidence_score=$2, confidence_label=$3, confidence_note=$4 WHERE id=$1`,
+		id, score, label, note); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// FindingNodeInfo 由独立 finding id 反查探索节点 id 与任务 id。
+// record_finding_verdict 的触发上下文只带独立 id，reporter 需要 node_id 才能写报告。
+func (d *DB) FindingNodeInfo(id int64) (nodeID, taskID int64, err error) {
+	err = d.QueryRow(`SELECT node_id, task_id FROM findings WHERE id=$1`, id).Scan(&nodeID, &taskID)
+	return
+}
+
+// RecordFindingVerdict 是前置评判写回的完整事务：写置信评估 + 按结论推进处置状态。
+// 状态推进规则（原 severity 永不被改）：
+//   - sufficient(score 1.0)：证据充分 → confirmed（已确认）
+//   - questionable/low/likely_false：保持 pending，只在报告/UI 标注，等人工裁决
+//
+// 误报的最终裁决(false_positive)永远留给用户，评判 Agent 只能给 low/likely_false 建议。
+// 幂等：已评判过的 finding 返回 (false, nil)，不重复推进状态。
+func (d *DB) RecordFindingVerdict(ctx context.Context, id int64, score float64, label, note string) (bool, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	written, err := RecordFindingConfidenceTx(ctx, tx, id, score, label, note)
+	if err != nil || !written {
+		return written, err
+	}
+	if label == ConfidenceSufficient {
+		if _, _, _, _, err := SetFindingStatusTx(ctx, tx, id, FindingConfirmed); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row
 // whose node_id matches — report_finding returns that node id, so an agent tool
 // can address the finding it just created. Returns rows affected (0 when no row).
@@ -757,6 +1093,9 @@ type FindingMeta struct {
 	ID       int64
 	Status   string
 	AssetIDs []int64
+	// 前置评判置信（AI 产出，供 agent 提示与人工复核门禁消费；不参与权重）。
+	ConfidenceScore float64
+	ConfidenceLabel string
 }
 
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
@@ -774,8 +1113,10 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
-		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
+	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids,
+		(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id),
+		COALESCE(confidence_score,0), COALESCE(confidence_label,'')
+		FROM findings WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
 	}
@@ -784,11 +1125,163 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount); err != nil {
+		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount, &m.ConfidenceScore, &m.ConfidenceLabel); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)
 		out[nid] = m
+	}
+	return out, rows.Err()
+}
+
+// ---------- 报告撰写生命周期状态机 ----------
+// 独立于 triage status，只跟踪 reporter 写报告这一步。所有写操作都用条件
+// UPDATE（WHERE report_state IN (...)）保证幂等与并发安全：两个 verdict 同时
+// 到达时只有一个能触发写报告；看门狗与 reporter 竞态时 done 不会被暂停。
+
+// StartReportWriting marks a finding as writing and binds the reporter session.
+// Returns true if this call performed the transition (none/paused/done → writing).
+// A done→writing transition is a legitimate "resume rewrite" (reporter 重跑).
+func (d *DB) StartReportWriting(id int64, sessionKey string) (bool, error) {
+	res, err := d.Exec(`UPDATE findings
+		SET report_state=$2, report_started_at=now(), report_session_key=$3
+		WHERE id=$1 AND COALESCE(report_state,'none') IN ('none','paused','done')`,
+		id, ReportWriting, sessionKey)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// MarkReportDone marks a finding's report as done. Called together with the
+// report body write; also clears the bound session and started_at.
+func (d *DB) MarkReportDone(id int64) error {
+	_, err := d.Exec(`UPDATE findings
+		SET report_state=$2, report_started_at=NULL, report_session_key=''
+		WHERE id=$1`, id, ReportDone)
+	return err
+}
+
+// PauseStaleReportWriting moves findings whose report has been writing longer
+// than timeout but whose report body is still empty into paused. Returns the
+// finding ids actually paused (for the watchdog to cancel reporter sessions).
+// A written report body is never paused; concurrent done-writes win.
+func (d *DB) PauseStaleReportWriting(timeout time.Duration, now time.Time) ([]int64, error) {
+	cutoff := now.Add(-timeout)
+	rows, err := d.Query(`UPDATE findings
+		SET report_state=$1
+		WHERE COALESCE(report_state,'none')=$2
+		  AND report_started_at IS NOT NULL
+		  AND report_started_at < $3
+		  AND COALESCE(report,'')=''
+		RETURNING id`, ReportPaused, ReportWriting, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// PauseReportWriting manually pauses a writing finding (writing→paused, CAS).
+// Returns true if the transition happened. Used by the manual pause API; the
+// caller cancels the bound reporter session afterwards on a best-effort basis.
+func (d *DB) PauseReportWriting(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE findings
+		SET report_state=$2, report_session_key=''
+		WHERE id=$1 AND COALESCE(report_state,'none')=$3`,
+		id, ReportPaused, ReportWriting)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PrepareReportResume moves a paused finding back to writing with a fresh
+// started_at so the watchdog starts a new window, and clears the stale session
+// key. Returns true if the finding was actually paused.
+func (d *DB) PrepareReportResume(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE findings
+		SET report_state=$2, report_started_at=now(), report_session_key=''
+		WHERE id=$1 AND COALESCE(report_state,'none')=$3`,
+		id, ReportWriting, ReportPaused)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ReportSessionKey returns the reporter session key currently bound to a finding.
+func (d *DB) ReportSessionKey(id int64) (string, error) {
+	var key string
+	err := d.QueryRow(`SELECT COALESCE(report_session_key,'') FROM findings WHERE id=$1`, id).Scan(&key)
+	return key, err
+}
+
+// MarkReportDoneByNodeID is the same transition keyed by exploration node id,
+// used by update_finding_report (whose public "finding_id" arg is really a node id).
+func (d *DB) MarkReportDoneByNodeID(nodeID int64) error {
+	_, err := d.Exec(`UPDATE findings SET report_state=$1, report_session_key='' WHERE node_id=$2 AND report_state<>$1`,
+		ReportDone, nodeID)
+	return err
+}
+
+// ReportStateOf returns the current report writing state for a finding.
+func (d *DB) ReportStateOf(id int64) (string, error) {
+	var state string
+	err := d.QueryRow(`SELECT COALESCE(report_state,'none') FROM findings WHERE id=$1`, id).Scan(&state)
+	return state, err
+}
+
+// BindReportSession attributes a running reporter conversation to every
+// writing finding of the task that has no session bound yet. Called from
+// runTriggeredRun once the conversation id is known. A merged reporter run
+// (one conversation for several verdicts) binds the same session to all of them,
+// so cancelling that session stops every stale report.
+func (d *DB) BindReportSession(taskID, sessionID int64) (int64, error) {
+	res, err := d.Exec(`UPDATE findings
+		SET report_session_key=$2
+		WHERE task_id=$1
+		  AND COALESCE(report_state,'none')=$3
+		  AND COALESCE(report_session_key,'')=''`,
+		taskID, strconv.FormatInt(sessionID, 10), ReportWriting)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ReportSessionKeys resolves the reporter session ids for paused findings,
+// used by the watchdog to cancel their still-running triggered runs.
+func (d *DB) ReportSessionKeys(ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := d.Query(`SELECT DISTINCT report_session_key FROM findings
+		WHERE id = ANY($1::bigint[]) AND COALESCE(report_session_key,'')<>''`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		if n, e := strconv.ParseInt(s, 10, 64); e == nil && n > 0 {
+			out = append(out, n)
+		}
 	}
 	return out, rows.Err()
 }

@@ -65,10 +65,15 @@ func jsonbClean(b []byte) []byte {
 
 // Node is a typed reasoning node (= old task_nodes). kind ∈ goal|intent|finding|hint.
 type Node struct {
-	FindingID     int64           `json:"finding_id,omitempty"` // populated by finding-aware reads; never inferred from ID
-	FindingNodeID int64           `json:"finding_node_id,omitempty"`
-	TrafficCount  int             `json:"traffic_count,omitempty"`
-	ID            int64           `json:"id"`
+	FindingID       int64           `json:"finding_id,omitempty"` // populated by finding-aware reads; never inferred from ID
+	FindingNodeID   int64           `json:"finding_node_id,omitempty"`
+	TrafficCount    int             `json:"traffic_count,omitempty"`
+	// 二开：漏洞处置状态与置信，由 PopulateFindingTrafficIDs 从独立 findings 行 graft。
+	// 与 State（探索节点 confirmed/dismissed）严格分离，对外叫 triage_status。
+	TriageStatus    string          `json:"triage_status,omitempty"`
+	ConfidenceScore float64         `json:"confidence_score,omitempty"`
+	ConfidenceLabel string          `json:"confidence_label,omitempty"`
+	ID              int64           `json:"id"`
 	Kind          string          `json:"kind"`
 	Payload       json.RawMessage `json:"payload"`
 	Priority      int             `json:"priority"`
@@ -995,6 +1000,59 @@ func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 			return nil, err
 		}
 		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// NegativeFindingLead 是一条人工否定裁决产生的深挖线索。
+// Weight 越大越优先(误报1<重复2<忽略3<风险接受4)；只由人工裁决驱动，AI 置信不进权重。
+type NegativeFindingLead struct {
+	FindingNodeID int64
+	FindingID     int64
+	Status        string
+	Weight        int
+	UpstreamIntent int64 // 该 finding 由哪个意图 yields 产生(深挖应沿此意向上游继续)
+	Summary       string
+}
+
+// NegativeFindingLeads 实时计算当前探索里所有"人工否定裁决"漏洞的深挖线索。
+// 沿 yields 边反查 finding 的上游意图；不迁移、不持久化、完全可逆。
+// 只查 findings.status ∈ 4 种否定状态——低置信(AI 评估)不在此列。
+func (s *ExplorationStore) NegativeFindingLeads() ([]NegativeFindingLead, error) {
+	rows, err := s.db.Query(`
+SELECT n.id, f.id, f.status, n.payload,
+       (SELECT e.src_id FROM exploration_edges e
+        WHERE e.exploration_id=$1 AND e.dst_id=n.id AND e.rel=$2 LIMIT 1)
+FROM findings f
+JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=$1
+JOIN tasks t ON t.id=f.task_id AND t.exploration_id=$1
+WHERE f.status IN ($3,$4,$5,$6)
+ORDER BY
+  CASE f.status WHEN $6 THEN 4 WHEN $5 THEN 3 WHEN $4 THEN 2 WHEN $3 THEN 1 END DESC,
+  f.id DESC`, s.expID, RelYields,
+		FindingFalsePositive, FindingDuplicate, FindingIgnored, FindingRiskAccepted)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NegativeFindingLead
+	for rows.Next() {
+		var l NegativeFindingLead
+		var payload []byte
+		var upstream sql.NullInt64
+		if err := rows.Scan(&l.FindingNodeID, &l.FindingID, &l.Status, &payload, &upstream); err != nil {
+			return nil, err
+		}
+		l.Weight = FindingStatusWeight(l.Status)
+		if upstream.Valid {
+			l.UpstreamIntent = upstream.Int64
+		}
+		var p map[string]any
+		_ = json.Unmarshal(payload, &p)
+		if s, _ := p["summary"].(string); s != "" {
+			l.Summary = s
+		}
+		out = append(out, l)
 	}
 	return out, rows.Err()
 }

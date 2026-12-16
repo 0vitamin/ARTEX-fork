@@ -184,3 +184,110 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		"queued":    queued,
 	})
 }
+
+// comboDeepen creates ONE high-priority human intent that cross-links several
+// findings from the SAME task (same asset). The DB layer rejects any finding
+// that is not a live finding node in this task's exploration — no asset leap
+// across tasks is possible. Task admission revives/queues through the shared path.
+func (s *Server) comboDeepen(w http.ResponseWriter, r *http.Request) {
+	taskID := int64(atoiDefault(r.PathValue("id"), 0))
+	if taskID <= 0 {
+		writeErr(w, 400, "bad task id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	var req struct {
+		FindingIDs  []int64 `json:"finding_ids"`
+		Description string  `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+		} else {
+			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+		}
+		return
+	}
+	description := strings.TrimSpace(req.Description)
+	switch {
+	case len(req.FindingIDs) < 2:
+		writeErr(w, 400, "组合拳至少需要 2 个漏洞")
+		return
+	case len(req.FindingIDs) > 20:
+		writeErr(w, 400, "组合拳最多关联 20 个漏洞")
+		return
+	case description == "":
+		writeErr(w, 400, "description is required")
+		return
+	case utf8.RuneCountInString(description) > maxFindingFollowUpRunes:
+		writeErr(w, 400, fmt.Sprintf("description must be at most %d characters", maxFindingFollowUpRunes))
+		return
+	}
+
+	t, ok := s.m.Task(i64s(taskID))
+	if !ok || t == nil {
+		writeErr(w, 409, "task is no longer available")
+		return
+	}
+	if !s.engine.beginTaskOperation(t.ID) {
+		writeErr(w, 409, "task is being deleted")
+		return
+	}
+	defer s.engine.decInflight(t.ID)
+
+	// Hard same-task gate: reject inherited / foreign / unknown findings before
+	// any graph write. This is the code-level anti-asset-leap check.
+	findings, err := s.m.pg.FindingsByIDs(req.FindingIDs)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if len(findings) != len(req.FindingIDs) {
+		writeErr(w, 400, "部分漏洞不存在")
+		return
+	}
+	for _, f := range findings {
+		if f.TaskID == nil || *f.TaskID != taskID || f.NodeID == nil {
+			writeErr(w, 400, "组合拳只能使用本任务的漏洞（不可跨任务/不可使用继承只读漏洞）")
+			return
+		}
+	}
+
+	audit := db.Activity{
+		Worker:  "system",
+		Kind:    "text",
+		Summary: "人工提交组合拳深挖意图",
+		Detail:  description,
+	}
+	intentID, audit, err := t.Store.AddComboFollowUpIntent(req.FindingIDs, description, audit)
+	if errors.Is(err, db.ErrFindingOriginUnavailable) {
+		writeErr(w, 409, "漏洞来源任务或节点已不可用")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	queued, err := s.admitTask(t, "resume")
+	if err != nil {
+		if rollbackErr := t.Store.DiscardOpenIntent(intentID); rollbackErr != nil {
+			err = errors.Join(err, fmt.Errorf("discard combo intent %d: %w", intentID, rollbackErr))
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.engine.Broadcaster().Publish(t.ID, audit)
+	s.engine.touch(t.ID)
+	state := "open"
+	if current, stateErr := t.Store.GetNode(intentID); stateErr == nil && current != nil {
+		state = current.State
+	}
+	writeJSON(w, 200, map[string]any{
+		"task_id":      t.ID,
+		"intent_id":    i64s(intentID),
+		"linked_count": len(findings),
+		"state":        state,
+		"queued":       queued,
+	})
+}

@@ -1143,6 +1143,20 @@ CREATE TRIGGER trg_conversation_retest_delete BEFORE DELETE ON conversations
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
 
+-- 漏洞前置评判(Agent)产生的置信评估：与 severity(原始等级)、status(处置状态)正交，
+-- 三者作者与消费者各不相同。score 0~1；label 四档；note 证据复核说明。
+-- 原始等级 severity 永不被置信覆盖；低置信不进权重线索，只驱动报告标注与人工复核门禁。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_score REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_label TEXT NOT NULL DEFAULT 'sufficient';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_note TEXT NOT NULL DEFAULT '';
+
+-- 报告撰写生命周期状态：none 未开始 / writing 撰写中 / paused 超时暂停(待恢复) / done 已完成。
+-- 独立于 triage_status：只跟踪 reporter 写报告这步，报告超时卡住时由看门狗置 paused，
+-- 详情页可手动"恢复撰写"(重新触发 reporter 重写，不是续原会话)。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_started_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_session_key TEXT NOT NULL DEFAULT '';
+
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
     source_traffic_id TEXT NOT NULL,

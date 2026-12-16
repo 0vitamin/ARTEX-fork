@@ -517,3 +517,141 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 		t.Fatalf("missing source node: want ErrFindingOriginUnavailable, got %v", err)
 	}
 }
+
+func TestAddComboFollowUpIntent(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	task, err := d.CreateTask("combo follow-up", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	other, err := d.CreateTask("combo other task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(other.ID)
+
+	mkAsset := func(suffix string, taskID int64) int64 {
+		a, e := d.Assets().UpsertRootDomain(UpsertRootDomainReq{
+			Domain: fmt.Sprintf("combo-%s-%d.example.test", suffix, time.Now().UnixNano()),
+			TaskID: taskID,
+		})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return a
+	}
+	assetA := mkAsset("a", task.ID)
+	assetB := mkAsset("b", task.ID)
+	defer d.Exec(`DELETE FROM assets WHERE id IN ($1,$2)`, assetA, assetB)
+	assetOther := mkAsset("other", other.ID)
+	defer d.Exec(`DELETE FROM assets WHERE id=$1`, assetOther)
+
+	store := d.Exploration(task.ExplorationID)
+	otherStore := d.Exploration(other.ExplorationID)
+	makeFinding := func(st *ExplorationStore, taskID int64, assets []int64, label string) (findingID, nodeID int64) {
+		nid, e := st.AddNode(KindFinding, map[string]any{"summary": label}, 5, "confirmed", "worker", assets)
+		if e != nil {
+			t.Fatal(e)
+		}
+		fid, e := d.AddFinding(taskID, nid, "test", label, SeverityHigh, label, "", "worker", assets)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return fid, nid
+	}
+	f1, n1 := makeFinding(store, task.ID, []int64{assetA}, "f1")
+	f2, n2 := makeFinding(store, task.ID, []int64{assetB}, "f2")
+	f3, n3 := makeFinding(store, task.ID, []int64{assetA}, "f3")
+	foreign, _ := makeFinding(otherStore, other.ID, []int64{assetOther}, "foreign")
+
+	auditInput := Activity{Worker: "system", Kind: "text", Summary: "组合拳深挖", Detail: "交叉利用"}
+	intentID, audit, err := store.AddComboFollowUpIntent(
+		[]int64{f1, f2, f3, f1}, // f1 duplicate → de-duped
+		"三个漏洞打组合拳", auditInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if audit.ID <= 0 || audit.NodeID == nil || *audit.NodeID != intentID {
+		t.Fatalf("combo audit mismatch: %+v", audit)
+	}
+	node, err := store.GetNode(intentID)
+	if err != nil || node == nil || node.Kind != KindIntent || node.Priority != 10 || node.State != "open" || node.Origin != "human" {
+		t.Fatalf("combo intent metadata: node=%+v err=%v", node, err)
+	}
+	// payload.combo + de-duped source ids
+	b, _ := json.Marshal(node.Payload)
+	var payload struct {
+		Combo   bool    `json:"combo"`
+		Summary string  `json:"summary"`
+		FIDs    []int64 `json:"source_finding_ids"`
+	}
+	if err := json.Unmarshal(b, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Combo || payload.Summary != "三个漏洞打组合拳" || len(payload.FIDs) != 3 {
+		t.Fatalf("combo payload: %+v", payload)
+	}
+	// anchor union = {assetA, assetB}
+	var anchorCount int
+	if err := d.QueryRow(`SELECT COUNT(DISTINCT asset_id) FROM exploration_anchors WHERE node_id=$1`, intentID).Scan(&anchorCount); err != nil {
+		t.Fatal(err)
+	}
+	if anchorCount != 2 {
+		t.Fatalf("combo anchor union: got %d, want 2", anchorCount)
+	}
+	// 3 derived_from edges, one per source node
+	var edgeCount int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM exploration_edges
+		WHERE exploration_id=$1 AND rel=$2 AND dst_id=$3 AND src_id = ANY($4::bigint[])`,
+		task.ExplorationID, RelDerivedFrom, intentID, []int64{n1, n2, n3}).Scan(&edgeCount); err != nil {
+		t.Fatal(err)
+	}
+	if edgeCount != 3 {
+		t.Fatalf("combo derived_from edges: got %d, want 3", edgeCount)
+	}
+
+	// cross-task finding must roll back the whole thing
+	var nodesBefore, edgesBefore int
+	d.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID).Scan(&nodesBefore)
+	d.QueryRow(`SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1`, task.ExplorationID).Scan(&edgesBefore)
+	if _, _, err := store.AddComboFollowUpIntent([]int64{f1, foreign}, "cross task", auditInput); !errors.Is(err, ErrFindingOriginUnavailable) {
+		t.Fatalf("cross-task combo: want ErrFindingOriginUnavailable, got %v", err)
+	}
+	var nodesAfter, edgesAfter int
+	d.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID).Scan(&nodesAfter)
+	d.QueryRow(`SELECT COUNT(*) FROM exploration_edges WHERE exploration_id=$1`, task.ExplorationID).Scan(&edgesAfter)
+	if nodesAfter != nodesBefore || edgesAfter != edgesBefore {
+		t.Fatalf("cross-task rollback failed: nodes %d->%d edges %d->%d", nodesBefore, nodesAfter, edgesBefore, edgesAfter)
+	}
+
+	// single id must be rejected
+	if _, _, err := store.AddComboFollowUpIntent([]int64{f1}, "single", auditInput); !errors.Is(err, ErrFindingOriginUnavailable) {
+		t.Fatalf("single id combo: want ErrFindingOriginUnavailable, got %v", err)
+	}
+}
+
+func TestFindingsByIDs(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	fid, err := d.AddFinding(0, 0, "test", "", SeverityLow, "by-id summary", "", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM findings WHERE id=$1`, fid)
+	got, err := d.FindingsByIDs([]int64{fid, 999999})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != fid || got[0].Summary != "by-id summary" {
+		t.Fatalf("FindingsByIDs: %+v", got)
+	}
+}

@@ -864,7 +864,9 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	if err := json.Unmarshal(snapshot, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.FromStatus != "pending" || snap.ToStatus != FindingFixed {
+	// 二开：CreateFindingRetest 会把状态推进到 in_progress（用户复测中，agent 避开），
+	// 因此 FinishFindingRetest 的 from 是 in_progress 而非 pending。
+	if snap.FromStatus != FindingInProgress || snap.ToStatus != FindingFixed {
 		t.Fatalf("快照的状态流转不对: %s → %s", snap.FromStatus, snap.ToStatus)
 	}
 	// 快照要带渲染所需字段，否则推送出来是空壳。

@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowLeftIcon, ArrowUpRightIcon, Loader2Icon, PlayIcon, ShieldAlertIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
@@ -52,6 +52,35 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
       <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
     </div>
   );
+}
+
+// reportStateBadge renders the report writing lifecycle state: writing (with
+// elapsed time), paused, done. Returns null for '' / none so nothing renders.
+function reportStateBadge(state?: string, startedAt?: string) {
+  if (!state) return null;
+  if (state === "writing") {
+    let elapsed = "";
+    if (startedAt) {
+      const mins = Math.max(0, Math.round((Date.now() - new Date(startedAt).getTime()) / 60000));
+      if (Number.isFinite(mins)) elapsed = ` · 已用时 ${mins} 分钟`;
+    }
+    return (
+      <Badge variant="secondary" className="gap-1">
+        <Loader2Icon className="size-3 animate-spin" /> 报告撰写中{elapsed}
+      </Badge>
+    );
+  }
+  if (state === "paused") {
+    return (
+      <Badge variant="outline" className="gap-1 text-amber-600">
+        <SquareIcon className="size-3" /> 报告撰写已暂停（超时/手动）
+      </Badge>
+    );
+  }
+  if (state === "done") {
+    return <Badge variant="outline" className="gap-1 text-emerald-600">报告已生成</Badge>;
+  }
+  return null;
 }
 
 function FindingDetailInner() {
@@ -111,6 +140,37 @@ function FindingDetailInner() {
     [finding, id],
   );
 
+  const [reportBusy, setReportBusy] = React.useState(false);
+
+  const pauseReport = React.useCallback(async () => {
+    if (!finding || finding.inherited || reportBusy) return;
+    setReportBusy(true);
+    try {
+      const r = await api.pauseReport(id);
+      setFinding((cur) => (cur ? { ...cur, report_state: r.report_state } : cur));
+      toast.success("已暂停报告撰写");
+    } catch (e) {
+      toast.error("暂停失败：" + (e as Error).message);
+    } finally {
+      setReportBusy(false);
+    }
+  }, [finding, id, reportBusy]);
+
+  const resumeReport = React.useCallback(async () => {
+    if (!finding || finding.inherited || reportBusy) return;
+    setReportBusy(true);
+    try {
+      const r = await api.resumeReport(id);
+      setFinding((cur) => (cur ? { ...cur, report_state: r.report_state } : cur));
+      toast.success("已触发报告重写");
+      load();
+    } catch (e) {
+      toast.error("恢复失败：" + (e as Error).message);
+    } finally {
+      setReportBusy(false);
+    }
+  }, [finding, id, reportBusy, load]);
+
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
@@ -147,6 +207,9 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          {finding.confidence_label && (
+            <StatusBadge domain="confidence" value={finding.confidence_label} dot />
+          )}
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
           )}
@@ -172,6 +235,32 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
+              {/* 前置评判置信：AI 证据评估，非定论；低置信只提示人工复核，不改等级/不判误报 */}
+              {finding.confidence_label && (
+                <Card>
+                  <CardHeader className="flex flex-row items-center justify-between gap-2">
+                    <CardTitle className="text-sm">前置评判 · 置信评估</CardTitle>
+                    <StatusBadge domain="confidence" value={finding.confidence_label} dot />
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2">
+                    {typeof finding.confidence_score === "number" && (
+                      <p className="text-xs text-muted-foreground">
+                        置信分数：{finding.confidence_score.toFixed(2)} / 1.00（AI 对证据充分度的评估，非漏洞定论）
+                      </p>
+                    )}
+                    {finding.confidence_note && (
+                      <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.confidence_note}</p>
+                    )}
+                    {["questionable", "low", "likely_false"].includes(finding.confidence_label) && (
+                      <Alert>
+                        <AlertDescription>
+                          该漏洞置信偏低，需人工复核后再决定是否提交/定级。AI 的评估不自动判定误报，也不修改严重等级。
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
                 <CardHeader>
@@ -196,9 +285,24 @@ function FindingDetailInner() {
               />
               {/* 证据下方：详细报告(Markdown 渲染) */}
               <Card>
-                <CardHeader className="flex-row items-center justify-between">
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
                   <CardTitle className="text-sm">详细报告</CardTitle>
-                  {finding.report && <CopyButton text={finding.report} successMessage="已复制详细报告" />}
+                  <div className="flex items-center gap-2">
+                    {reportStateBadge(finding.report_state, finding.report_started_at)}
+                    {!finding.inherited && finding.report_state === "writing" && (
+                      <Button size="sm" variant="outline" onClick={pauseReport} disabled={reportBusy}>
+                        {reportBusy ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
+                        暂停撰写
+                      </Button>
+                    )}
+                    {!finding.inherited && finding.report_state === "paused" && (
+                      <Button size="sm" variant="outline" onClick={resumeReport} disabled={reportBusy}>
+                        {reportBusy ? <Loader2Icon className="animate-spin" /> : <PlayIcon />}
+                        恢复撰写
+                      </Button>
+                    )}
+                    {finding.report && <CopyButton text={finding.report} successMessage="已复制详细报告" />}
+                  </div>
                 </CardHeader>
                 <CardContent>
                   {finding.report_stale ? (

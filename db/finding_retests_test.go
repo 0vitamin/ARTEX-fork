@@ -194,7 +194,8 @@ func TestRetestFixedTriageOnlyAfterSuccessfulCompletion(t *testing.T) {
 		{"fixed", "completed", FindingFixed},
 		{"fixed", "failed", FindingInProgress},
 		{"fixed", "stopped", FindingInProgress},
-		{"reproduced", "completed", FindingInProgress},
+		// 二开：reproduced(复现成功)推进到 confirmed 结案，不再是空操作。
+		{"reproduced", "completed", FindingConfirmed},
 		{"inconclusive", "completed", FindingInProgress},
 		{"", "completed", FindingInProgress},
 	} {

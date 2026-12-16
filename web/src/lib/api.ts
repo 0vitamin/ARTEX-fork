@@ -37,6 +37,7 @@ import type {
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
+  FindingComboDeepenResponse,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -683,6 +684,19 @@ export const api = {
     }),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+  pauseReport: (id: string) =>
+    post<{ finding_id: string; report_state: string; changed: boolean }>(
+      `/exploration/findings/${encodeURIComponent(id)}/report/pause`,
+    ),
+  resumeReport: (id: string) =>
+    post<{ finding_id: string; report_state: string; changed: boolean }>(
+      `/exploration/findings/${encodeURIComponent(id)}/report/resume`,
+    ),
+  comboDeepenFinding: (taskId: string, findingIds: string[], description: string) =>
+    post<FindingComboDeepenResponse>(`/tasks/${taskId}/findings/combo-deepen`, {
+      finding_ids: findingIds,
+      description,
+    }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(
