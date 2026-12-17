@@ -502,6 +502,7 @@ export interface Finding {
   // 前置评判(Agent)置信评估：与 severity/status 正交。作者=validator，消费者=报告/人工复核门禁。
   confidence_score?: number;
   confidence_label?: string;
+  confidence_judged?: boolean;
   confidence_note?: string;
   // 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
   report_state?: string;

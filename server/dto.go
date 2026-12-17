@@ -316,9 +316,10 @@ type FindingDTO struct {
 	Severity  string `json:"severity"`       // critical | high | medium | low
 	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	// 前置评判(Agent)置信评估：与 severity/status 正交，severity 永不被覆盖。
-	ConfidenceScore float64 `json:"confidence_score"`
-	ConfidenceLabel string  `json:"confidence_label"` // sufficient | questionable | low | likely_false
-	ConfidenceNote  string  `json:"confidence_note"`
+	ConfidenceScore  float64 `json:"confidence_score"`
+	ConfidenceLabel  string  `json:"confidence_label"` // sufficient | questionable | low | likely_false
+	ConfidenceNote   string  `json:"confidence_note"`
+	ConfidenceJudged bool    `json:"confidence_judged"` // false = validator 尚未写回，此时 score/label 只是列默认值
 	// 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
 	ReportState     string `json:"report_state,omitempty"`
 	ReportStartedAt string `json:"report_started_at,omitempty"`
@@ -463,9 +464,10 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Evidence:        f.Evidence,
 		Report:          f.Report,
 		TS:              rfc3339(f.CreatedAt),
-		ConfidenceScore: f.ConfidenceScore,
-		ConfidenceLabel: f.ConfidenceLabel,
-		ConfidenceNote:  f.ConfidenceNote,
+		ConfidenceScore:  f.ConfidenceScore,
+		ConfidenceLabel:  f.ConfidenceLabel,
+		ConfidenceNote:   f.ConfidenceNote,
+		ConfidenceJudged: f.ConfidenceJudged,
 		ReportState:     f.ReportState,
 	}
 	if f.ReportStartedAt != nil {

@@ -1149,6 +1149,12 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_score REAL NOT NULL DEFAULT 1.0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_label TEXT NOT NULL DEFAULT 'sufficient';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_note TEXT NOT NULL DEFAULT '';
+-- 前置评判是否真的写回过（幂等哨兵）。不能用 confidence_label 判断：它的列默认值
+-- 就是 'sufficient'，"非空" 恒成立，会把第一次写回误判成"已评判"而整条评判链空转。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_judged BOOLEAN NOT NULL DEFAULT false;
+-- 老库回填：确有评判痕迹（note 非空或分数已偏离默认）的标为已评判，避免重评覆盖人工结论。
+UPDATE findings SET confidence_judged = true
+ WHERE confidence_judged = false AND (confidence_note <> '' OR confidence_score <> 1.0);
 
 -- 报告撰写生命周期状态：none 未开始 / writing 撰写中 / paused 超时暂停(待恢复) / done 已完成。
 -- 独立于 triage_status：只跟踪 reporter 写报告这步，报告超时卡住时由看门狗置 paused，

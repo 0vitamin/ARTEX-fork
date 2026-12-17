@@ -207,8 +207,10 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
-          {finding.confidence_label && (
-            <StatusBadge domain="confidence" value={finding.confidence_label} dot />
+          {finding.confidence_judged ? (
+            <StatusBadge domain="confidence" value={finding.confidence_label ?? "sufficient"} dot />
+          ) : (
+            <Badge variant="outline">待评判</Badge>
           )}
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
@@ -236,11 +238,11 @@ function FindingDetailInner() {
                 </CardContent>
               </Card>
               {/* 前置评判置信：AI 证据评估，非定论；低置信只提示人工复核，不改等级/不判误报 */}
-              {finding.confidence_label && (
+              {finding.confidence_judged && (
                 <Card>
                   <CardHeader className="flex flex-row items-center justify-between gap-2">
                     <CardTitle className="text-sm">前置评判 · 置信评估</CardTitle>
-                    <StatusBadge domain="confidence" value={finding.confidence_label} dot />
+                    <StatusBadge domain="confidence" value={finding.confidence_label!} dot />
                   </CardHeader>
                   <CardContent className="flex flex-col gap-2">
                     {typeof finding.confidence_score === "number" && (
@@ -251,7 +253,7 @@ function FindingDetailInner() {
                     {finding.confidence_note && (
                       <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.confidence_note}</p>
                     )}
-                    {["questionable", "low", "likely_false"].includes(finding.confidence_label) && (
+                    {["questionable", "low", "likely_false"].includes(finding.confidence_label!) && (
                       <Alert>
                         <AlertDescription>
                           该漏洞置信偏低，需人工复核后再决定是否提交/定级。AI 的评估不自动判定误报，也不修改严重等级。

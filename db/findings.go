@@ -33,9 +33,10 @@ type DBFinding struct {
 	Status    string
 	Report    string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	// 前置评判(Agent)置信评估：与 Severity/Status 正交，原始等级永不被覆盖。
-	ConfidenceScore float64
-	ConfidenceLabel string
-	ConfidenceNote  string
+	ConfidenceScore  float64
+	ConfidenceLabel  string
+	ConfidenceNote   string
+	ConfidenceJudged bool // 是否已被 validator 真正写回过(幂等哨兵)；false = 尚未评判
 	// 报告撰写生命周期状态(独立于 Status)：none/writing/paused/done。
 	ReportState      string
 	ReportStartedAt  *time.Time
@@ -196,7 +197,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
-	       COALESCE(f.confidence_score, 1.0), COALESCE(f.confidence_label, 'sufficient'), COALESCE(f.confidence_note, ''),
+	       COALESCE(f.confidence_score, 1.0), COALESCE(f.confidence_label, 'sufficient'), COALESCE(f.confidence_note, ''), COALESCE(f.confidence_judged, false),
 	       COALESCE(f.report_state, 'none'), f.report_started_at, COALESCE(f.report_session_key, ''),
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
@@ -212,7 +213,7 @@ func scanFindings(rows interface {
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
 			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount); err != nil {
 			return nil, err
 		}
@@ -768,7 +769,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
 			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
@@ -898,7 +899,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-		&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote,
+		&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
 		&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -976,15 +977,18 @@ type FindingConfidence struct {
 // 语义：
 //   - severity（原始等级）、status（处置状态）都不由本函数改；status 的推进由调用方
 //     显式通过 SetFindingStatusTx 完成，保持"字段作者分明"。
-//   - 幂等：confidence_label 已非默认 'sufficient' 时拒绝覆盖（一次评判只写一次），
-//     返回 (false, nil) 让调用方识别为重复写回而非错误。
+//   - 幂等：confidence_judged 已为 true 时拒绝覆盖（一次评判只写一次），
+//     返回 (false, nil) 让调用方识别为重复写回而非错误。**不能用 confidence_label
+//     判断**：该列默认值就是 'sufficient'，"非空" 恒成立，会把第一次写回误判成
+//     已评判，导致 validator 空转、reporter 永不触发。
 //   - score 必须在 [0,1]，label 必须是四档之一。
 func RecordFindingConfidenceTx(ctx context.Context, tx *sql.Tx, id int64, score float64, label, note string) (bool, error) {
 	if score < 0 || score > 1 || !ValidConfidenceLabel(label) {
 		return false, RecordFindingConfidenceError
 	}
-	var curLabel, curStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT confidence_label, COALESCE(status,'pending') FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&curLabel, &curStatus); err != nil {
+	var curJudged bool
+	var curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT confidence_judged, COALESCE(status,'pending') FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&curJudged, &curStatus); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -995,11 +999,11 @@ func RecordFindingConfidenceTx(ctx context.Context, tx *sql.Tx, id int64, score 
 	if IsTerminalFindingStatus(curStatus) {
 		return false, nil
 	}
-	// 幂等：任何非空 label 都算已评判过（含 sufficient），一次评判只写一次。
-	if curLabel != "" {
+	// 幂等：judged 哨兵由本函数唯一置位，重复写回一律跳过。
+	if curJudged {
 		return false, nil // 已评判过，幂等跳过
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET confidence_score=$2, confidence_label=$3, confidence_note=$4 WHERE id=$1`,
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET confidence_score=$2, confidence_label=$3, confidence_note=$4, confidence_judged=true WHERE id=$1`,
 		id, score, label, note); err != nil {
 		return false, err
 	}
