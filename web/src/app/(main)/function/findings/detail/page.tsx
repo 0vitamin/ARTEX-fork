@@ -80,6 +80,76 @@ function CollapsibleMarkdown({ text }: { text: string }) {
   );
 }
 
+type VerdictBlock = { label: string; icon: string; tone: string; hint: string; body: string };
+
+const VERDICT_SECTIONS: { title: string; icon: string; tone: string; hint: string }[] = [
+  { title: "已证实", icon: "✅", tone: "border-emerald-500/40 bg-emerald-500/[0.07]", hint: "复核到的事实" },
+  { title: "未证实", icon: "❓", tone: "border-amber-500/40 bg-amber-500/[0.07]", hint: "断言但没验证" },
+  { title: "判定建议", icon: "⚠️", tone: "border-sky-500/40 bg-sky-500/[0.07]", hint: "重复 / 等级 / 复核重点" },
+];
+
+/** 把评判结论按 ### 标题拆块。少于两块说明是老格式(自由发挥)，返回 null 交给兜底渲染。 */
+function splitVerdict(text: string): VerdictBlock[] | null {
+  const raw: { head: string; body: string[] }[] = [];
+  const pre: string[] = [];
+  let cur: { head: string; body: string[] } | null = null;
+  for (const ln of text.split(/\r?\n/)) {
+    const m = /^###\s+(.+)$/.exec(ln.trim());
+    if (m) {
+      if (cur) raw.push(cur);
+      cur = { head: m[1], body: [] };
+    } else if (cur) {
+      cur.body.push(ln);
+    } else {
+      pre.push(ln);
+    }
+  }
+  if (cur) raw.push(cur);
+  if (raw.length < 2) return null;
+  const preText = pre.join("\n").trim();
+  if (preText) raw.unshift({ head: "总述", body: [preText] });
+  return raw.map((b) => {
+    const hit = VERDICT_SECTIONS.find((s) => b.head.includes(s.title));
+    return {
+      label: hit ? hit.title : b.head,
+      icon: hit ? hit.icon : "•",
+      tone: hit ? hit.tone : "border-border bg-muted/30",
+      hint: hit ? hit.hint : "",
+      body: b.body.join("\n").trim(),
+    };
+  });
+}
+
+/** 评判结论：三段式渲染(已证实/未证实/判定建议各一张小卡)，老数据回退成折叠长文。 */
+function VerdictNote({ text }: { text: string }) {
+  const [open, setOpen] = React.useState(false);
+  const blocks = React.useMemo(() => splitVerdict(text), [text]);
+  if (!blocks) return <CollapsibleMarkdown text={text} />;
+  const isLong = text.length > 700 || text.split("\n").length > 16;
+  const shown = open || !isLong ? blocks : blocks.slice(0, 2);
+  return (
+    <div className="space-y-2">
+      {shown.map((b, i) => (
+        <div key={i} className={"min-w-0 rounded-md border px-2.5 py-2 " + b.tone}>
+          <div className="mb-1 flex items-center gap-1.5 text-xs font-medium">
+            <span>{b.icon}</span>
+            <span>{b.label}</span>
+            {b.hint && <span className="text-[11px] font-normal text-muted-foreground">· {b.hint}</span>}
+          </div>
+          <div className="text-xs leading-relaxed [&_li]:my-0.5 [&_p]:my-0 [&_ul]:my-0 [&_ul]:pl-4">
+            <Markdown text={b.body || "无"} />
+          </div>
+        </div>
+      ))}
+      {isLong && (
+        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setOpen(!open)}>
+          {open ? "收起" : `展开其余 ${blocks.length - shown.length} 块`}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-3 py-2.5">
@@ -294,7 +364,7 @@ function FindingDetailInner() {
                         </span>
                       </div>
                     )}
-                    {finding.confidence_note && <CollapsibleMarkdown text={finding.confidence_note} />}
+                    {finding.confidence_note && <VerdictNote text={finding.confidence_note} />}
                     {["questionable", "low", "likely_false"].includes(finding.confidence_label!) && (
                       <Alert>
                         <AlertDescription>

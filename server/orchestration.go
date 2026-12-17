@@ -469,7 +469,7 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			"finding_id": strParam("独立漏洞记录 ID（report_finding 返回 JSON 的 finding_id）"),
 			"score":      map[string]any{"type": "number", "description": "置信系数 0~1"},
 			"label":      map[string]any{"type": "string", "enum": []string{"sufficient", "questionable", "low", "likely_false"}, "description": "置信标签"},
-			"note":       strParam("证据复核说明：复现步骤、实际观察、与原证据的差异及结论依据（Markdown）"),
+			"note":       strParam("证据复核说明(Markdown)。必须严格用三个三级标题分块：'### ✅ 已证实'、'### ❓ 未证实'、'### ⚠️ 判定建议'，标题文字一字不差——前端按标题拆成三块渲染，写错会显示成一坨。每块用 '-' 一行一条，没有内容写'无'。"),
 		}, "finding_id", "score", "label"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -605,6 +605,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.upgradeReporterTriggerToVerdict() // 老库补迁移:reporter 触发器 report_finding → record_finding_verdict(一次性)
 	s.seedValidatorAgent()            // 预置「漏洞评判」agent + report_finding 触发器(一次性)
+	s.upgradeValidatorPromptV2()      // 老库:validator 提示词刷成 note 三段式(一次性,不动用户改过的)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
@@ -891,6 +892,35 @@ func (s *Server) seedValidatorAgent() {
 		log.Printf("[validator] 创建触发器失败: %v", err)
 	}
 	log.Printf("[validator] 已预置「漏洞评判」agent + report_finding 触发器")
+}
+
+// upgradeValidatorPromptV2 把老库里仍是 v1 默认文案的 validator 提示词刷成 v2。
+// v2 的差别只有一处：note 被约束成三段式(### ✅ 已证实 / ### ❓ 未证实 / ### ⚠️ 判定建议)，
+// 前端靠这三个标题把结论拆块渲染 —— 老库升级后不换提示词，新漏洞的结论依旧是自由发挥的一坨。
+// 用户改过的提示词一律不动(逐字比对 v1 默认值)。一次性。
+func (s *Server) upgradeValidatorPromptV2() {
+	const flag = "validator_prompt_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	a, err := s.m.pg.GetAgentByKey("validator")
+	if err != nil || a == nil {
+		return // 没有 validator(用户删了)，无需升级
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[validator] 读取提示词失败,跳过 v2 升级: %v", err)
+		return
+	}
+	if strings.TrimSpace(cur) != strings.TrimSpace(agent.ValidatorDefaultPromptV1) {
+		return // 用户改过，尊重用户版本
+	}
+	if _, err := s.m.pg.SavePrompt(a.ID, agent.ValidatorDefaultPrompt, "升级到 v2：note 改为三段式，便于前端分块渲染", "system"); err != nil {
+		log.Printf("[validator] 提示词升级到 v2 失败: %v", err)
+		return
+	}
+	log.Printf("[validator] 提示词已升级到 v2(note 三段式)")
 }
 
 // upgradeReporterTriggerMessage 把老库里仍是默认文案的 reporter 触发消息刷成新版本。
