@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -13,6 +15,48 @@ import (
 )
 
 const maxFindingFollowUpRunes = 4000
+
+// flexInt64s 同时接受 [12,13] 与 ["12","13"] 两种写法，并按出现顺序去重。
+//
+// 前端 finding id 在 UI 层一律是字符串（路由参数、下拉 value、checkbox 都是 string），
+// 早期版本直接把 string[] 塞进 finding_ids，后端按 []int64 解码就整体 400：
+//
+//	bad json: json: cannot unmarshal string into .finding_ids.0 of type int64
+//
+// 这里做一次宽容解析，前端还没升级的机器也不会被卡住。重复 id 顺手去重：
+// 同一个漏洞选两次原来会走到「部分漏洞不存在」的 400，容易误判成漏洞丢了。
+type flexInt64s []int64
+
+func (f *flexInt64s) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || string(b) == "null" {
+		*f = nil
+		return nil
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make([]int64, 0, len(raw))
+	seen := make(map[int64]struct{}, len(raw))
+	for _, item := range raw {
+		s := strings.Trim(strings.TrimSpace(string(item)), `"`)
+		if s == "" || s == "null" {
+			continue
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return fmt.Errorf("finding_ids 含非法 id %q", s)
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	*f = out
+	return nil
+}
 
 func findingPaginationParam(raw string, fallback, upperBound int) int {
 	value := atoiDefault(raw, fallback)
@@ -197,8 +241,8 @@ func (s *Server) comboDeepen(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
-		FindingIDs  []int64 `json:"finding_ids"`
-		Description string  `json:"description"`
+		FindingIDs  flexInt64s `json:"finding_ids"`
+		Description string     `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -238,7 +282,7 @@ func (s *Server) comboDeepen(w http.ResponseWriter, r *http.Request) {
 
 	// Hard same-task gate: reject inherited / foreign / unknown findings before
 	// any graph write. This is the code-level anti-asset-leap check.
-	findings, err := s.m.pg.FindingsByIDs(req.FindingIDs)
+	findings, err := s.m.pg.FindingsByIDs([]int64(req.FindingIDs))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -260,7 +304,7 @@ func (s *Server) comboDeepen(w http.ResponseWriter, r *http.Request) {
 		Summary: "人工提交组合拳深挖意图",
 		Detail:  description,
 	}
-	intentID, audit, err := t.Store.AddComboFollowUpIntent(req.FindingIDs, description, audit)
+	intentID, audit, err := t.Store.AddComboFollowUpIntent([]int64(req.FindingIDs), description, audit)
 	if errors.Is(err, db.ErrFindingOriginUnavailable) {
 		writeErr(w, 409, "漏洞来源任务或节点已不可用")
 		return

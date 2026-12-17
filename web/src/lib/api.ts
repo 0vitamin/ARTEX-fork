@@ -694,7 +694,10 @@ export const api = {
     ),
   comboDeepenFinding: (taskId: string, findingIds: string[], description: string) =>
     post<FindingComboDeepenResponse>(`/tasks/${taskId}/findings/combo-deepen`, {
-      finding_ids: findingIds,
+      // 后端 finding_ids 是 []int64；finding id 在 UI 层一路都是 string
+      // （路由参数 / 下拉 value），必须显式转数字，否则后端解码直接 400：
+      // bad json: cannot unmarshal string into .finding_ids.0 of type int64
+      finding_ids: findingIds.map((id) => Number(id)),
       description,
     }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
