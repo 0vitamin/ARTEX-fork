@@ -130,6 +130,25 @@ jlist() {  # jlist <json文件> <key> → 该 key 的所有字符串值，一行
         | sed 's/^[^:]*: *"//; s/"$//'
 }
 
+# 取最新 tag。优先用 github.com 的 302 跳转（不消耗 API 配额，共享出口 IP 也不会被限流），
+# API 只作兜底 —— 未认证限流只有 60 次/小时，Kali 上很容易撞满。
+latest_tag() {
+    local loc t
+    # 注意：不能用 -o /dev/null —— Windows 原生 curl 打不开 /dev/null 会 exit 23。
+    curl -sS --max-time 20 \
+        -D "$(npath "$TMP/redirect.hdr")" -o "$(npath "$TMP/redirect.body")" \
+        "https://github.com/$REPO/releases/latest" 2>/dev/null || true
+    loc="$(grep -i '^location:' "$TMP/redirect.hdr" 2>/dev/null | tail -n1 | tr -d '\r' | sed 's/^[Ll]ocation: *//')"
+    case "$loc" in
+        */tag/*) printf '%s' "${loc##*/tag/}"; return 0 ;;
+    esac
+    if api_get "$TMP/latest.json" "$API/releases/latest" 2>/dev/null; then
+        t="$(jstr "$TMP/latest.json" tag_name)"
+        if [ -n "$t" ]; then printf '%s' "$t"; return 0; fi
+    fi
+    return 1
+}
+
 # ---------------------------------------------------------------- 当前版本
 current_version() {
     local body
@@ -176,10 +195,12 @@ if [ "$MODE" = "list" ]; then
     fi
     echo
     echo "可用 Release:"
-    api_get "$TMP/releases.json" "$API/releases?per_page=10" \
-        || die "拉取 Release 列表失败（网络、代理或被 GitHub 限流；可 export GITHUB_TOKEN=...）"
-    # tag_name 按 Release 顺序出现，一行一个
-    jlist "$TMP/releases.json" tag_name | sed 's/^/  /'
+    if api_get "$TMP/releases.json" "$API/releases?per_page=10" 2>/dev/null; then
+        # tag_name 按 Release 顺序出现，一行一个
+        jlist "$TMP/releases.json" tag_name | sed 's/^/  /'
+    else
+        echo "  (GitHub API 限流/不可达；最新版看 --check，或 export GITHUB_TOKEN=... 再试)"
+    fi
     exit 0
 fi
 
@@ -199,24 +220,19 @@ fi
 
 # ---------------------------------------------------------------- 查最新版
 echo
-echo "查询 GitHub Release ..."
-api_get "$TMP/latest.json" "$API/releases/latest" \
-    || die "拉取 /releases/latest 失败 —— 无正式 Release、网络不通或被限流（可 export GITHUB_TOKEN=...）"
-
-LATEST="$(jstr "$TMP/latest.json" tag_name)"
-if [ -z "$LATEST" ]; then
-    echo "响应前 200 字节:" >&2
-    head -c 200 "$TMP/latest.json" >&2 || true
-    echo >&2
-    die "无法从 GitHub 响应里解析 tag_name"
-fi
+echo "查询最新版本 ..."
+LATEST="$(latest_tag || true)"
+[ -n "$LATEST" ] || die "取不到最新版本号 —— 网络不通、仓库没有正式 Release，或 GitHub 响应异常"
 VER="${LATEST#v}"
 ASSET="artex-$VER-$OS-$ARCH.zip"
 
-if ! jlist "$TMP/latest.json" browser_download_url | grep -q "/$ASSET\$"; then
-    echo "该 Release 的下载资产:" >&2
-    jlist "$TMP/latest.json" browser_download_url | sed 's#.*/#  - #' >&2
-    die "缺少当前平台的安装包: $ASSET"
+# 资产预检只有 API 拿到清单时才做；302 法不含资产列表，直接交给下载环节报错。
+if [ -f "$TMP/latest.json" ] && [ -n "$(jlist "$TMP/latest.json" browser_download_url)" ]; then
+    if ! jlist "$TMP/latest.json" browser_download_url | grep -q "/$ASSET\$"; then
+        echo "该 Release 的下载资产:" >&2
+        jlist "$TMP/latest.json" browser_download_url | sed 's#.*/#  - #' >&2
+        die "缺少当前平台的安装包: $ASSET"
+    fi
 fi
 
 echo "最新版本 : $LATEST  ($ASSET)"
