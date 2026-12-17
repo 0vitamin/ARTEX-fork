@@ -341,6 +341,21 @@ function FindingDetailInner() {
           <div className="grid gap-4 lg:grid-cols-3">
             {/* 左栏 */}
             <div className="flex flex-col gap-4 lg:col-span-2">
+              {/* 同型归并：重复条目不进报告，证据留着能拆 */}
+              {finding.canonical_id ? (
+                <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+                  <CardContent className="flex flex-wrap items-center gap-2 py-3 text-sm">
+                    <span className="font-medium text-amber-600 dark:text-amber-400">重复条目</span>
+                    <span className="text-muted-foreground">
+                      与
+                      <Link className="mx-1 underline hover:text-foreground" href={`/function/findings/detail?id=${finding.canonical_id}`}>
+                        #{finding.canonical_id}
+                      </Link>
+                      属同型（同类别 + 同主域），报告只写主条目，这条仅作影响面证据。
+                    </span>
+                  </CardContent>
+                </Card>
+              ) : null}
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">摘要</CardTitle>

@@ -327,6 +327,10 @@ type FindingDTO struct {
 	CVSSScore        float64  `json:"cvss_score,omitempty"`
 	CVSSVector       string   `json:"cvss_vector,omitempty"`
 	SeverityMissing  []string `json:"severity_missing,omitempty"`
+	// 同型归并：canonical_id 非空表示这条是重复条目，指向主条目。
+	DedupKey    string `json:"dedup_key,omitempty"`
+	CanonicalID *int64 `json:"canonical_id,omitempty"`
+	NeedsChain  bool   `json:"needs_chain,omitempty"`
 	// 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
 	ReportState     string `json:"report_state,omitempty"`
 	ReportStartedAt string `json:"report_started_at,omitempty"`
@@ -480,6 +484,9 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		CVSSScore:        f.CVSSScore,
 		CVSSVector:       f.CVSSVector,
 		SeverityMissing:  f.SeverityMissing,
+		DedupKey:         f.DedupKey,
+		CanonicalID:      f.CanonicalID,
+		NeedsChain:       f.NeedsChain,
 		ReportState:      f.ReportState,
 	}
 	if f.ReportStartedAt != nil {

@@ -510,6 +510,10 @@ export interface Finding {
   cvss_score?: number;
   cvss_vector?: string;
   severity_missing?: string[];
+  // 同型归并：canonical_id 非空 = 这条是重复条目，指向主条目。
+  dedup_key?: string;
+  canonical_id?: number | null;
+  needs_chain?: boolean;
   // 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
   report_state?: string;
   report_started_at?: string;

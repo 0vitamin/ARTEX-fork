@@ -213,7 +213,14 @@ export function FindingsTable({
                       <span className="truncate font-medium">{f.name || f.vulnclass || "未分类"}</span>
                     )}
                     <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
-                    <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                      {f.canonical_id ? (
+                        <Badge variant="outline" className="border-amber-500/50 text-amber-600 dark:text-amber-400">
+                          重复 · #{f.canonical_id}
+                        </Badge>
+                      ) : null}
+                    </div>
                   </div>
                 </TableCell>
                 <TableCell>

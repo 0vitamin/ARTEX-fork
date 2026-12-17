@@ -1109,6 +1109,13 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_reason   TEXT NOT NULL DE
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_score        REAL NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS cvss_vector       TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_missing  JSONB NOT NULL DEFAULT '[]';
+
+-- 同型归并：dedup_key 是代码算的指纹（类别|主域|签名），canonical_id 指向最早那条同名记录。
+-- 命中不拦截、照样落库，只挂指针 + status='duplicate'，报告只写主条目；证据永远能拆回来。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dedup_key    TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS canonical_id BIGINT;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS needs_chain  BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_findings_dedup ON findings (task_id, dedup_key) WHERE dedup_key <> '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);

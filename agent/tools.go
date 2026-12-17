@@ -1374,6 +1374,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 			result.EvidenceNote += msg + "。"
 		}
+		if recorded.DuplicateOf != nil {
+			msg := fmt.Sprintf("已归并为重复条目：与本任务下 #%d 同类别同主域，记录已保存但状态为 duplicate，报告只写主条目。不要再重复上报同型漏洞。", *recorded.DuplicateOf)
+			if result.EvidenceNote != "" {
+				result.EvidenceNote += " "
+			}
+			result.EvidenceNote += msg
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			note := "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"

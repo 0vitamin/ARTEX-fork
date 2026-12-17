@@ -44,6 +44,10 @@ type DBFinding struct {
 	CVSSScore        float64
 	CVSSVector       string
 	SeverityMissing  []string
+	// 同型归并：DedupKey 是代码算的指纹，CanonicalID 指向主条目（非空的都是重复条目）。
+	DedupKey    string
+	CanonicalID *int64
+	NeedsChain  bool
 	// 报告撰写生命周期状态(独立于 Status)：none/writing/paused/done。
 	ReportState      string
 	ReportStartedAt  *time.Time
@@ -208,7 +212,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(f.report_state, 'none'), f.report_started_at, COALESCE(f.report_session_key, ''),
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
 	       COALESCE(f.original_severity, ''), COALESCE(f.severity_reason, ''), COALESCE(f.cvss_score, 0),
-	       COALESCE(f.cvss_vector, ''), COALESCE(f.severity_missing::text, '[]')`
+	       COALESCE(f.cvss_vector, ''), COALESCE(f.severity_missing::text, '[]'),
+	       COALESCE(f.dedup_key, ''), f.canonical_id, COALESCE(f.needs_chain, false)`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -224,7 +229,8 @@ func scanFindings(rows interface {
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
 			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
 			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount,
-			&f.OriginalSeverity, &f.SeverityReason, &f.CVSSScore, &f.CVSSVector, &missingJSON); err != nil {
+			&f.OriginalSeverity, &f.SeverityReason, &f.CVSSScore, &f.CVSSVector, &missingJSON,
+			&f.DedupKey, &f.CanonicalID, &f.NeedsChain); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)

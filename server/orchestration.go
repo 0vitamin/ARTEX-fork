@@ -597,6 +597,11 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 // 这里按触发器语义手工匹配（enabled + on_tool_call + ToolNames 含 record_finding_verdict
 // + 搬运 ToolCallMessage），用户改了/删了触发器照旧生效，不会绕过开关。
 func (s *Server) fireReporterOnVerdict(findingID, nodeID, taskID int64, toolInput []byte, toolOutput string) {
+	// 重复条目不值得写报告：报告只写主条目，其余挂在主条目下的「影响面」里。
+	if f, ferr := s.m.pg.GetFinding(findingID); ferr == nil && f != nil && f.CanonicalID != nil && *f.CanonicalID > 0 {
+		log.Printf("[report-state] finding %d 是 #%d 的重复条目，跳过报告撰写", findingID, *f.CanonicalID)
+		return
+	}
 	triggers, err := s.m.pg.ListEnabledTriggers()
 	if err != nil {
 		log.Printf("[report-state] 读取触发器失败，无法唤起 reporter: %v", err)

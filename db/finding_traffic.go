@@ -343,6 +343,8 @@ type RecordedFinding struct {
 	CVSSVector       string   `json:"cvss_vector"`
 	SeverityMissing  []string `json:"severity_missing,omitempty"`
 	SeverityReason   string   `json:"severity_reason,omitempty"`
+	// 同型归并：非空表示这条是重复条目，值指向最早那条的主条目 ID。
+	DuplicateOf *int64 `json:"duplicate_of,omitempty"`
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -409,13 +411,38 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
+	// 同型归并：算指纹，命中同 task 已有主条目就挂指针、标记 duplicate，但不拦截落库。
+	// 证据必须留下，人得能拆开；报告只写主条目。
+	// 资产域名优先于证据里猜的域名（证据里攻击者域名常出现更多次）。
+	assetHost := ""
+	if len(in.AssetIDs) > 0 {
+		_ = tx.QueryRow(`SELECT COALESCE(domain,'') FROM assets WHERE id=$1 AND COALESCE(domain,'')<>'' LIMIT 1`,
+			in.AssetIDs[0]).Scan(&assetHost)
+	}
+	dedupKey := DedupKey(in.VulnClass, in.Name, in.Evidence, in.Summary, assetHost)
+	var canonicalID *int64
+	rowStatus := "pending"
+	if dedupKey != "" && in.TaskID > 0 {
+		var cid int64
+		derr := tx.QueryRow(`SELECT COALESCE(canonical_id, id) FROM findings
+WHERE task_id=$1 AND dedup_key=$2 ORDER BY id LIMIT 1`, in.TaskID, dedupKey).Scan(&cid)
+		switch {
+		case derr == nil:
+			canonicalID = &cid
+			rowStatus = "duplicate"
+		case derr != sql.ErrNoRows:
+			return nil, derr
+		}
+	}
 	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,
-		original_severity,severity_reason,cvss_score,cvss_vector,severity_missing)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+		original_severity,severity_reason,cvss_score,cvss_vector,severity_missing,dedup_key,canonical_id,status)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULLIF($15,''),$16,$17) RETURNING id`,
 		in.TaskID, out.NodeID, in.VulnClass, in.Name, sev, in.Summary, in.Evidence, in.Worker, string(raw),
-		oriSeverity, strings.Join(inf.Reasons, "；"), inf.Score, inf.Vector.String(), string(missingJSON)).Scan(&out.FindingID); err != nil {
+		oriSeverity, strings.Join(inf.Reasons, "；"), inf.Score, inf.Vector.String(), string(missingJSON),
+		dedupKey, canonicalID, rowStatus).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
+	out.DuplicateOf = canonicalID
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
 	// 原子一致，不存在提交成功却没入队、消息永久丢失的窗口。
 	// 这里的失败被隔离在保存点上、不影响漏洞写入（见函数注释），因此忽略返回值。
