@@ -45,6 +45,41 @@ function fmtTime(ts: string) {
 }
 
 // FieldRow is one label/value line in the right-hand status panel.
+function confidenceBarClass(label?: string) {
+  switch (label) {
+    case "sufficient":
+      return "bg-emerald-500";
+    case "questionable":
+      return "bg-amber-500";
+    case "low":
+      return "bg-orange-500";
+    case "likely_false":
+      return "bg-rose-500";
+    default:
+      return "bg-muted-foreground/40";
+  }
+}
+
+/** 置信说明是 Markdown 长文，默认折叠到 11rem，点开看全文。 */
+function CollapsibleMarkdown({ text }: { text: string }) {
+  const [open, setOpen] = React.useState(false);
+  const isLong = text.length > 700 || text.split("\n").length > 14;
+  if (!isLong) return <Markdown text={text} />;
+  return (
+    <div className="min-w-0">
+      <div className={open ? "" : "relative max-h-44 overflow-hidden"}>
+        <Markdown text={text} />
+        {!open && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-card to-transparent" />
+        )}
+      </div>
+      <Button size="sm" variant="ghost" className="mt-1 h-7 px-2 text-xs" onClick={() => setOpen(!open)}>
+        {open ? "收起" : "展开全文"}
+      </Button>
+    </div>
+  );
+}
+
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-3 py-2.5">
@@ -244,15 +279,22 @@ function FindingDetailInner() {
                     <CardTitle className="text-sm">前置评判 · 置信评估</CardTitle>
                     <StatusBadge domain="confidence" value={finding.confidence_label!} dot />
                   </CardHeader>
-                  <CardContent className="flex flex-col gap-2">
+                  <CardContent className="flex flex-col gap-2.5">
                     {typeof finding.confidence_score === "number" && (
-                      <p className="text-xs text-muted-foreground">
-                        置信分数：{finding.confidence_score.toFixed(2)} / 1.00（AI 对证据充分度的评估，非漏洞定论）
-                      </p>
+                      <div className="flex items-center gap-2.5">
+                        <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={"h-full rounded-full transition-all " + confidenceBarClass(finding.confidence_label)}
+                            style={{ width: Math.max(2, Math.min(100, finding.confidence_score * 100)) + "%" }}
+                          />
+                        </div>
+                        <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                          {finding.confidence_score.toFixed(2)}
+                          <span className="text-muted-foreground/60"> / 1.00</span>
+                        </span>
+                      </div>
                     )}
-                    {finding.confidence_note && (
-                      <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.confidence_note}</p>
-                    )}
+                    {finding.confidence_note && <CollapsibleMarkdown text={finding.confidence_note} />}
                     {["questionable", "low", "likely_false"].includes(finding.confidence_label!) && (
                       <Alert>
                         <AlertDescription>
