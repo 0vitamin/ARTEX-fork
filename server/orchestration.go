@@ -504,9 +504,55 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			if _, ew := s.m.pg.StartReportWriting(id, ""); ew != nil {
 				log.Printf("[report-state] mark writing for finding %d failed: %v", id, ew)
 			}
-			return actool.Text(fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
-				id, a.Score, a.Label, nodeID, taskID, id)), nil
+			out := fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
+				id, a.Score, a.Label, nodeID, taskID, id)
+			// 立刻唤起 reporter。不能指望 scheduler 的 tool-call 触发器：validator 本身是
+			// triggered run，它的工具调用只写 conversation_activities，而 NewToolCallsSince
+			// 只扫 activity 表（任务执行期），所以 record_finding_verdict 这条事件 scheduler
+			// 永远看不到 —— 这就是"评判完成后不写报告"的根因。
+			s.fireReporterOnVerdict(id, nodeID, taskID, in, out)
+			return actool.Text(out), nil
 		})
+}
+
+// fireReporterOnVerdict 在评判写回成功后直接唤起 reporter 会话。
+//
+// 为什么必须手工 fire 而不走 scheduler：
+//   - scheduler 的 tool-call 触发器由 NewToolCallsSince 驱动，只扫 activity 表；
+//   - activity 表只在任务执行期（exploration store）写入，triggered agent run（validator
+//     就属于这类）的工具调用落在 conversation_activities，scheduler 看不到；
+//   - 于是 reporter 触发器（ToolNames 含 record_finding_verdict）永远不会 fire。
+//
+// 这里按触发器语义手工匹配（enabled + on_tool_call + ToolNames 含 record_finding_verdict
+// + 搬运 ToolCallMessage），用户改了/删了触发器照旧生效，不会绕过开关。
+func (s *Server) fireReporterOnVerdict(findingID, nodeID, taskID int64, toolInput []byte, toolOutput string) {
+	triggers, err := s.m.pg.ListEnabledTriggers()
+	if err != nil {
+		log.Printf("[report-state] 读取触发器失败，无法唤起 reporter: %v", err)
+		return
+	}
+	desc, goal := "", ""
+	if taskID > 0 {
+		if t, gerr := s.m.pg.GetTask(taskID); gerr == nil && t != nil {
+			desc, goal = t.Description, t.Goal
+		}
+	}
+	msgCtx := fmt.Sprintf("\n\n【本次由工具调用触发】\n工具: record_finding_verdict\n入参: %s\n返回: %s",
+		trunc(string(toolInput), 1500), trunc(toolOutput, 1500))
+	fired := 0
+	for _, tr := range triggers {
+		if !tr.OnToolCall || len(tr.ToolNames) == 0 || !containsFold(tr.ToolNames, "record_finding_verdict") {
+			continue
+		}
+		s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("工具触发 · record_finding_verdict · task#%d", taskID),
+			tr.ToolCallMessage+msgCtx, taskID, true, desc, goal)
+		fired++
+	}
+	if fired == 0 {
+		log.Printf("[report-state] finding %d (node %d) 评判已写回，但没有启用的 record_finding_verdict 触发器 —— 报告不会撰写", findingID, nodeID)
+		return
+	}
+	log.Printf("[report-state] finding %d (node %d) 评判写回后唤起 %d 个 reporter 触发", findingID, nodeID, fired)
 }
 
 // deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.

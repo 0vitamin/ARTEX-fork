@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -98,14 +99,22 @@ func (s *Server) resumeReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 重新触发 reporter；触发链会新建会话并由 runTriggeredRun 绑定回该 finding。
+	// 注意：不能只看内存 manager（重启后历史任务不在内存里，会静默不 fire 还返 200），
+	// 内存没命中要回落数据库取任务描述。
 	if f.TaskID != nil && f.NodeID != nil {
 		taskID := *f.TaskID
+		desc, goal := "", ""
 		if t, found := s.m.Task(strconv.FormatInt(taskID, 10)); found && t != nil {
-			s.StartTriggeredRun("reporter",
-				fmt.Sprintf("报告恢复 · finding#%d", id),
-				reportResumeMessage(id, *f.NodeID),
-				taskID, false, t.Description, t.Goal)
+			desc, goal = t.Description, t.Goal
+		} else if t, gerr := s.m.pg.GetTask(taskID); gerr == nil && t != nil {
+			desc, goal = t.Description, t.Goal
+		} else {
+			log.Printf("[report-state] resume finding %d: 取任务 %d 上下文失败，仍按空上下文触发", id, taskID)
 		}
+		s.StartTriggeredRun("reporter",
+			fmt.Sprintf("报告恢复 · finding#%d", id),
+			reportResumeMessage(id, *f.NodeID),
+			taskID, false, desc, goal)
 	}
 	writeJSON(w, 200, map[string]any{"finding_id": id, "report_state": db.ReportWriting, "changed": true})
 }
