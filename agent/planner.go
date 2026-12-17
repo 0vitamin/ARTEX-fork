@@ -344,6 +344,18 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return body + artifactSpec(workDir)
 }
 
+// frontierTopUpDirective 是【代码拥有】的硬指令，不进 agent_prompts，用户改提示词覆盖不掉。
+// 当探索前沿见底（open 意图 ≤1）时追加到本轮 user 输入，强制规划者把【互不依赖】的
+// 未覆盖方向一次性批量派出，而不是每次只挤一个、等它跑完再挤下一个（"一个个发"）。
+// 只有真正强依赖在跑 work 产出的方向才允许留到下一轮；绝不逼它编造 4 个假方向。
+func frontierTopUpDirective(open int) string {
+	return fmt.Sprintf(`\n\n⚠️【系统强制·探索前沿见底，本轮必须批量补货】当前 open 意图只剩 %d 条，几乎没有在排队的方向。
+- 若判断出【多个互不依赖、谁也不等谁】的未覆盖方向：用【一次 add_intent（intents 数组）】全部派出（最多 4 条），不要一条一条挤牙膏、每派一条就空等好几轮。
+- 只有当某方向【确实依赖正在跑的 work 尚未产出的 fact、或依赖 TodoWrite 里未完成的前置】时，才把那一条留到下一轮；其余能并行的方向一律本轮派足。
+- 禁止在存在 2 个以上独立方向时只派 1 条——那会让任务慢到无法接受。
+- 若确实只剩一条强依赖串行链、没有可并行的独立方向，才只派 1 条（并在 TodoWrite 记下后续步骤），这是唯一例外。`, open)
+}
+
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
 // planner is the intent generator and was previously a black box). Returns whether
@@ -458,7 +470,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
 		}
 	}
-	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**" +
+	// 前沿见底(open≤1)时追加代码拥有的批量补货硬指令——治"意图跑光后一个个发"。
+	// 每轮按实时 frontier 现状计算;DB 提示词改不掉这段。frontier 查询失败就跳过(不阻断规划)。
+	topUp := ""
+	if fr, err := ts.Frontier(2); err == nil && len(fr) <= 1 {
+		topUp = frontierTopUpDirective(len(fr))
+	}
+	input := lead + topUp + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
