@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -105,6 +107,11 @@ func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 	switch {
 	case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusTooManyRequests:
 		// 未认证的 GitHub API 是每 IP 每小时 60 次，共用出口 IP 时很容易撞上。
+		// 退回 github.com 的 302 跳转：那条路不消耗 API 配额，资产 URL 也能按
+		// 命名规则直接拼出来，整条升级链路照样能走完。
+		if rel, altErr := fetchLatestViaRedirect(ctx, c); altErr == nil {
+			return rel, nil
+		}
 		return nil, fmt.Errorf("GitHub 接口限流（每小时 60 次），请稍后再试")
 	case resp.StatusCode == http.StatusNotFound:
 		return nil, fmt.Errorf("仓库 %s 尚未发布任何正式版本", Repo)
@@ -136,4 +143,70 @@ func (r *Release) FindAsset(name string) (Asset, bool) {
 		}
 	}
 	return Asset{}, false
+}
+
+// fetchLatestViaRedirect 是 GitHub API 被限流时的降级通道。
+//
+// 读 github.com/<repo>/releases/latest 的 302 Location 拿 tag —— 这条路走的是网页
+// 而不是 API，不消耗每小时 60 次的配额，共用出口 IP 也不会撞 403。资产列表拿不到，
+// 但 Release 资产的命名是固定规则（build.sh 的 package_binary 决定），直接拼 URL 即可；
+// stage.go 只依赖 FindAsset + SHA256SUMS，所以整个升级流程不需要任何改动。
+func fetchLatestViaRedirect(ctx context.Context, c *http.Client) (*Release, error) {
+	pageURL := "https://github.com/" + Repo + "/releases/latest"
+
+	// 只读第一跳的 Location，不跟随 —— 跟随下去就是 HTML 页面了。
+	noFollow := *c
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkURL(req.URL); err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "artex-selfupdate")
+
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return nil, fmt.Errorf("github.com 未返回重定向（HTTP %d）", resp.StatusCode)
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkURL(u); err != nil {
+		return nil, err
+	}
+
+	const marker = "/releases/tag/"
+	i := strings.LastIndex(u.Path, marker)
+	if i < 0 {
+		return nil, fmt.Errorf("重定向目标不是 Release 页面: %s", u.Path)
+	}
+	tag := strings.Trim(u.Path[i+len(marker):], "/")
+	if tag == "" {
+		return nil, fmt.Errorf("重定向目标缺少 tag: %s", u.Path)
+	}
+
+	// 资产 URL 按 GitHub 的固定格式拼，下载时仍会走 checkRedirect 的域名白名单。
+	base := "https://github.com/" + Repo + "/releases/download/" + url.PathEscape(tag) + "/"
+	name := AssetName(tag, runtime.GOOS, runtime.GOARCH)
+	return &Release{
+		TagName: tag,
+		HTMLURL: "https://github.com/" + Repo + "/releases/tag/" + tag,
+		Assets: []Asset{
+			{Name: name, URL: base + name},
+			{Name: sumsAsset, URL: base + sumsAsset},
+		},
+	}, nil
 }

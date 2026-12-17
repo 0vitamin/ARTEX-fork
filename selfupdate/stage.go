@@ -81,7 +81,12 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 		_ = os.Remove(binPath)
 	}()
 
-	prog(PhaseDownload, 0, fmt.Sprintf("下载 %s（%s）…", name, humanSize(asset.Size)))
+	// 降级通道（api 限流走 302）拿不到资产体积，此时不显示总大小。
+	sizeNote := humanSize(asset.Size)
+	if asset.Size <= 0 {
+		sizeNote = "大小未知"
+	}
+	prog(PhaseDownload, 0, fmt.Sprintf("下载 %s（%s）…", name, sizeNote))
 	got, err := download(ctx, c, asset, zipPath, prog)
 	if err != nil {
 		return err
@@ -314,8 +319,16 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 	if w.total > 0 {
 		pct = int(w.written * 100 / w.total)
 	}
-	w.prog(PhaseDownload, pct, fmt.Sprintf("下载中 %s / %s", humanSize(w.written), humanSize(w.total)))
+	w.prog(PhaseDownload, pct, fmt.Sprintf("下载中 %s%s", humanSize(w.written), totalNote(w.total)))
 	return len(b), nil
+}
+
+// totalNote 返回进度文案里的总大小后缀；拿不到体积时（302 降级通道）省略。
+func totalNote(total int64) string {
+	if total <= 0 {
+		return ""
+	}
+	return " / " + humanSize(total)
 }
 
 func humanSize(n int64) string {
