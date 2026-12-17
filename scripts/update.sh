@@ -86,17 +86,31 @@ stop_service() {
     if have systemctl && systemctl is-active --quiet artex 2>/dev/null; then
         START_MODE=systemd
         systemctl stop artex
+        sleep 1
         return 0
     fi
     START_MODE=script
     # 顺序有讲究：start.sh 是守护循环，先杀 artex 的话它会立刻把旧二进制再拉起来。
-    pkill -TERM -f "$DIR/start\.sh" 2>/dev/null || true
-    pkill -TERM -f "$DIR/artex( |\$)" 2>/dev/null || true
-    sleep 2
-    if pgrep -f "$DIR/artex( |\$)" >/dev/null 2>&1; then
-        echo "进程未退出，强制结束"
-        pkill -KILL -f "$DIR/artex( |\$)" 2>/dev/null || true
+    pkill -TERM -f "start\.sh" 2>/dev/null || true
+    pkill -TERM -f "$DIR/artex" 2>/dev/null || true
+    # 关键：start.sh 里可能是 ./artex 启动，argv 不含绝对路径，只能按进程名匹配。
+    pkill -TERM -x artex 2>/dev/null || true
+    # 等它自己退出再往下走 —— 端口没释放，新进程根本起不来，健康检查就会读到老进程。
+    local i
+    for i in $(seq 1 10); do
+        pgrep -x artex >/dev/null 2>&1 || break
         sleep 1
+    done
+    if pgrep -x artex >/dev/null 2>&1; then
+        echo "进程未退出，强制结束"
+        pkill -KILL -f "$DIR/artex" 2>/dev/null || true
+        pkill -KILL -x artex 2>/dev/null || true
+        sleep 1
+    fi
+    if pgrep -x artex >/dev/null 2>&1; then
+        echo "仍在运行的 artex 进程:" >&2
+        pgrep -af artex 2>/dev/null | sed 's/^/  /' >&2 || true
+        die "杀不掉 artex 进程，端口会被占用，请手工处理后重试"
     fi
     return 0
 }
@@ -307,9 +321,33 @@ for _ in $(seq 1 "${ARTEX_HEALTH_WAIT:-60}"); do
     if [ -n "$NEWVER" ]; then break; fi
 done
 
+# 端口被旧进程占着时新进程起不来，健康检查会"成功"读到旧版本 —— 这种假成功必须揪出来。
+if [ -n "$NEWVER" ] && [ "$NEWVER" = "$CUR" ] && [ "$VER" != "$CUR" ]; then
+    echo >&2
+    echo "!! 期望 $VER，健康检查却仍报 $CUR —— 新进程没起来，旧进程可能在占端口" >&2
+    echo "   现场:" >&2
+    pgrep -af artex 2>/dev/null | sed 's/^/     /' >&2 || true
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnp 2>/dev/null | grep -E ":${PORT:-8787}\b" | sed 's/^/     /' >&2 || true
+    fi
+    if [ -f "$DIR/artex.log" ]; then
+        echo "   $DIR/artex.log 末 15 行:" >&2
+        tail -n 15 "$DIR/artex.log" | sed 's/^/     /' >&2 || true
+    fi
+    stop_service
+    cp -p "$BAK" "$DIR/artex"
+    start_service
+    sleep 5
+    die "更新未生效（已回滚到 $CUR）"
+fi
+
 if [ -z "$NEWVER" ]; then
     echo >&2
     echo "!! 新版本 ${ARTEX_HEALTH_WAIT:-60} 秒内没有响应 /api/health，自动回滚" >&2
+    if [ -f "$DIR/artex.log" ]; then
+        echo "   $DIR/artex.log 末 15 行:" >&2
+        tail -n 15 "$DIR/artex.log" | sed 's/^/     /' >&2 || true
+    fi
     stop_service
     cp -p "$BAK" "$DIR/artex"
     start_service
