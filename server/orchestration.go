@@ -11,9 +11,25 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/severity"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// confidenceLabelForScore 把检查表得分映射成置信标签。
+// 标签只有四档（db.ValidConfidenceLabel 的词表），档位边界固定，AI 无法自己选。
+func confidenceLabelForScore(score float64) string {
+	switch {
+	case score >= 0.99:
+		return "sufficient"
+	case score >= 0.5:
+		return "questionable"
+	case score > 0:
+		return "low"
+	default:
+		return "likely_false"
+	}
+}
 
 // jsonResult marshals v to a JSON tool result.
 func jsonResult(v any) (actool.Result, error) {
@@ -464,18 +480,26 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 // 评判完成（写回成功）后才唤起 reporter，实现"验证通过才写报告"。
 func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 	return wrTool("record_finding_verdict",
-		"前置评判 Agent 对漏洞做独立复现与证据链复核后，用本工具写回置信评估。finding_id 用 report_finding JSON 里返回的独立漏洞记录 ID。score 0~1：1.0=证据充分可稳定复现(sufficient)；0.4~0.7=部分证据/无法复现/结果不稳定(questionable)；0.1~0.3=证据矛盾/仅特征匹配(low)；0.0=反向证据证明不存在(likely_false)。本工具不改漏洞原始等级，也不判误报——只给置信建议，最终裁决由用户在页面完成。",
+		"前置评判 Agent 独立复现并复核证据链后，用本工具写回评判结果。finding_id 用 report_finding JSON 里返回的独立漏洞记录 ID。不要自己估分数：逐项勾选 checks，score 与 label 由代码按勾选数算出（四项全勾=sufficient，缺一项=questionable，只勾一项=low，全不勾=likely_false）。若勾了 impact_verified 但证据原文里找不到业务数据字段，系统会强制改判为未验证。本工具不改漏洞等级，也不判误报——只给置信建议，最终裁决由用户在页面完成。",
 		objSchema(map[string]any{
 			"finding_id": strParam("独立漏洞记录 ID（report_finding 返回 JSON 的 finding_id）"),
-			"score":      map[string]any{"type": "number", "description": "置信系数 0~1"},
-			"label":      map[string]any{"type": "string", "enum": []string{"sufficient", "questionable", "low", "likely_false"}, "description": "置信标签"},
-			"note":       strParam("证据复核说明(Markdown)。必须严格用三个三级标题分块：'### ✅ 已证实'、'### ❓ 未证实'、'### ⚠️ 判定建议'，标题文字一字不差——前端按标题拆成三块渲染，写错会显示成一坨。每块用 '-' 一行一条，没有内容写'无'。"),
-		}, "finding_id", "score", "label"),
+			"checks": map[string]any{
+				"type":        "object",
+				"description": "逐项勾选复核结果。分数由勾选数算出，不要自己估分，也不要省略任何一项。",
+				"required":    []string{"reproduced", "evidence_complete", "impact_verified", "no_assumption"},
+				"properties": map[string]any{
+					"reproduced":        map[string]any{"type": "boolean", "description": "独立重放了请求，结果与报告描述一致"},
+					"evidence_complete": map[string]any{"type": "boolean", "description": "证据链闭合：请求、响应、关键字段都能在证据原文里找到"},
+					"impact_verified":   map[string]any{"type": "boolean", "description": "实际影响已验证（真读到了数据 / 真执行成功），不是「理论上可以」"},
+					"no_assumption":     map[string]any{"type": "boolean", "description": "没有依赖任何未验证的前提（例如「假设攻击者能控制该子域」）"},
+				},
+			},
+			"note": strParam("证据复核说明(Markdown)。必须严格用三个三级标题分块：'### ✅ 已证实'、'### ❓ 未证实'、'### ⚠️ 判定建议'，标题文字一字不差——前端按标题拆成三块渲染，写错会显示成一坨。每块用 '-' 一行一条，没有内容写'无'。检查表由系统自动追加，不要自己写。"),
+		}, "finding_id", "checks", "note"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID json.RawMessage `json:"finding_id"`
-				Score     float64         `json:"score"`
-				Label     string          `json:"label"`
+				Checks    map[string]bool `json:"checks"`
 				Note      string          `json:"note"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -485,10 +509,54 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
-			if !db.ValidConfidenceLabel(a.Label) {
-				return actool.Errorf("label 必须是 sufficient/questionable/low/likely_false 之一"), nil
+			// 四项必须逐条明确勾选：缺一项就退回去，不允许「只写个分数」蒙混。
+			checkKeys := []string{"reproduced", "evidence_complete", "impact_verified", "no_assumption"}
+			for _, k := range checkKeys {
+				if _, ok := a.Checks[k]; !ok {
+					return actool.Errorf(fmt.Sprintf("checks 缺 %s：四项都要明确填 true 或 false，不能省略", k)), nil
+				}
 			}
-			written, err := s.m.pg.RecordFindingVerdict(ctx, id, a.Score, a.Label, a.Note)
+
+			// 交叉校验：勾了「实际影响已验证」，但证据原文里找不到支撑数据 → 强制改判。
+			// 这一步专治"把『能』当成『已经』"——报告里写着跨源读了数据，实际没带 Cookie。
+			var conflicts []string
+			if f, ferr := s.m.pg.GetFinding(id); ferr == nil && f != nil && a.Checks["impact_verified"] {
+				inf := severity.Infer(f.VulnClass, f.Name, f.Evidence+"\n"+f.Summary, f.Severity)
+				if len(inf.Missing) > 0 {
+					a.Checks["impact_verified"] = false
+					conflicts = append(conflicts, "证据原文里找不到支撑「实际影响已验证」的数据（缺："+strings.Join(inf.Missing, "、")+"），此项已强制记为未验证")
+				}
+			}
+
+			checked := 0
+			for _, k := range checkKeys {
+				if a.Checks[k] {
+					checked++
+				}
+			}
+			score := float64(checked) / float64(len(checkKeys))
+			label := confidenceLabelForScore(score)
+
+			mark := func(ok bool) string {
+				if ok {
+					return "✅"
+				}
+				return "❌"
+			}
+			table := "\n\n### 📋 检查表\n" +
+				"- " + mark(a.Checks["reproduced"]) + " 独立复现\n" +
+				"- " + mark(a.Checks["evidence_complete"]) + " 证据链闭合\n" +
+				"- " + mark(a.Checks["impact_verified"]) + " 实际影响已验证\n" +
+				"- " + mark(a.Checks["no_assumption"]) + " 无未验证前提\n"
+			for _, c := range conflicts {
+				table += "- ⚠️ " + c + "\n"
+			}
+			note := a.Note
+			if !strings.Contains(note, "### 📋 检查表") {
+				note += table
+			}
+
+			written, err := s.m.pg.RecordFindingVerdict(ctx, id, score, label, note)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -497,15 +565,18 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			}
 			nodeID, taskID, nerr := s.m.pg.FindingNodeInfo(id)
 			if nerr != nil {
-				return actool.Text(fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（但反查 node_id 失败，报告可能无法生成：%v）", id, a.Score, a.Label, nerr)), nil
+				return actool.Text(fmt.Sprintf("finding %d 评判已保存：%d/%d 项成立（score=%.2f label=%s，但反查 node_id 失败，报告可能无法生成：%v）", id, checked, len(checkKeys), score, label, nerr)), nil
 			}
 			// 评判写回成功 → 报告生命周期进入 writing（草稿从现在起计时，超时看门狗接管）。
 			// session_key 先留空，reporter 会话起来后由 B2 的接线回填以便取消。
 			if _, ew := s.m.pg.StartReportWriting(id, ""); ew != nil {
 				log.Printf("[report-state] mark writing for finding %d failed: %v", id, ew)
 			}
-			out := fmt.Sprintf("finding %d 评判已保存：score=%.2f label=%s（severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
-				id, a.Score, a.Label, nodeID, taskID, id)
+			out := fmt.Sprintf("finding %d 评判已保存：%d/%d 项成立（score=%.2f label=%s；severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
+				id, checked, len(checkKeys), score, label, nodeID, taskID, id)
+			for _, c := range conflicts {
+				out += " ⚠️ " + c + "。"
+			}
 			// 立刻唤起 reporter。不能指望 scheduler 的 tool-call 触发器：validator 本身是
 			// triggered run，它的工具调用只写 conversation_activities，而 NewToolCallsSince
 			// 只扫 activity 表（任务执行期），所以 record_finding_verdict 这条事件 scheduler
@@ -620,7 +691,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_verdict_checks"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -895,12 +966,17 @@ func (s *Server) seedValidatorAgent() {
 	log.Printf("[validator] 已预置「漏洞评判」agent + report_finding 触发器")
 }
 
-// upgradeValidatorPromptV2 把老库里仍是 v1 默认文案的 validator 提示词刷成 v2。
-// v2 的差别只有一处：note 被约束成三段式(### ✅ 已证实 / ### ❓ 未证实 / ### ⚠️ 判定建议)，
-// 前端靠这三个标题把结论拆块渲染 —— 老库升级后不换提示词，新漏洞的结论依旧是自由发挥的一坨。
-// 用户改过的提示词一律不动(逐字比对 v1 默认值)。一次性。
+// upgradeValidatorPromptV3 把老库里仍是内置默认文案的 validator 提示词刷到 v3。
+//
+// 历次差异：
+//   - v2：note 约束成三段式(### ✅ 已证实 / ### ❓ 未证实 / ### ⚠️ 判定建议)，
+//     前端靠这三个标题把结论拆块渲染 —— 不换提示词，新漏洞的结论依旧是一坨自由发挥。
+//   - v3：写回从「自己估 score/label」改成「逐项勾 checks」，分数由代码算；
+//     否则同一类 CORS 配置能从 0.85 飘到 0.55，报告就没人服。
+//
+// 用户改过的提示词一律不动（逐字比对内置默认值）。一次性。
 func (s *Server) upgradeValidatorPromptV2() {
-	const flag = "validator_prompt_v2"
+	const flag = "validator_prompt_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -911,17 +987,20 @@ func (s *Server) upgradeValidatorPromptV2() {
 	}
 	cur, err := s.m.pg.CurrentPrompt(a.ID)
 	if err != nil {
-		log.Printf("[validator] 读取提示词失败,跳过 v2 升级: %v", err)
+		log.Printf("[validator] 读取提示词失败,跳过 v3 升级: %v", err)
 		return
 	}
-	if strings.TrimSpace(cur) != strings.TrimSpace(agent.ValidatorDefaultPromptV1) {
+	trimmed := strings.TrimSpace(cur)
+	isBuiltin := trimmed == strings.TrimSpace(agent.ValidatorDefaultPromptV1) ||
+		trimmed == strings.TrimSpace(agent.ValidatorDefaultPromptV2)
+	if !isBuiltin {
 		return // 用户改过，尊重用户版本
 	}
-	if _, err := s.m.pg.SavePrompt(a.ID, agent.ValidatorDefaultPrompt, "升级到 v2：note 改为三段式，便于前端分块渲染", "system"); err != nil {
-		log.Printf("[validator] 提示词升级到 v2 失败: %v", err)
+	if _, err := s.m.pg.SavePrompt(a.ID, agent.ValidatorDefaultPrompt, "升级到 v3：写回改为逐项勾选 checks，置信分由代码计算；note 保持三段式", "system"); err != nil {
+		log.Printf("[validator] 提示词升级到 v3 失败: %v", err)
 		return
 	}
-	log.Printf("[validator] 提示词已升级到 v2(note 三段式)")
+	log.Printf("[validator] 提示词已升级到 v3(checks 打勾 + note 三段式)")
 }
 
 // upgradeReporterTriggerMessage 把老库里仍是默认文案的 reporter 触发消息刷成新版本。

@@ -92,6 +92,7 @@ const VERDICT_SECTIONS: { title: string; icon: string; tone: string; hint: strin
   { title: "已证实", icon: "✅", tone: "border-emerald-500/40 bg-emerald-500/[0.07]", hint: "复核到的事实" },
   { title: "未证实", icon: "❓", tone: "border-amber-500/40 bg-amber-500/[0.07]", hint: "断言但没验证" },
   { title: "判定建议", icon: "⚠️", tone: "border-sky-500/40 bg-sky-500/[0.07]", hint: "重复 / 等级 / 复核重点" },
+  { title: "检查表", icon: "📋", tone: "border-slate-500/40 bg-slate-500/[0.07]", hint: "代码按勾选算分，不靠 AI 估" },
 ];
 
 /** 把评判结论按 ### 标题拆块。少于两块说明是老格式(自由发挥)，返回 null 交给兜底渲染。 */
