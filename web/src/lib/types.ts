@@ -504,6 +504,12 @@ export interface Finding {
   confidence_label?: string;
   confidence_judged?: boolean;
   confidence_note?: string;
+  // 系统定级：severity 是按证据算出来的等级，original_severity 是上报原值。
+  original_severity?: string;
+  severity_reason?: string;
+  cvss_score?: number;
+  cvss_vector?: string;
+  severity_missing?: string[];
   // 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
   report_state?: string;
   report_started_at?: string;

@@ -606,6 +606,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerToVerdict() // 老库补迁移:reporter 触发器 report_finding → record_finding_verdict(一次性)
 	s.seedValidatorAgent()            // 预置「漏洞评判」agent + report_finding 触发器(一次性)
 	s.upgradeValidatorPromptV2()      // 老库:validator 提示词刷成 note 三段式(一次性,不动用户改过的)
+	s.recomputeLegacySeverity()       // 老库:按证据给历史漏洞补算一次 CVSS 等级(original_severity 为空才动)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
@@ -1140,4 +1141,20 @@ func (s *Server) seedAutoDefaultBindings() {
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// recomputeLegacySeverity 给历史漏洞按证据补算一次等级。
+//
+// 老数据的 severity 全是 worker(AI) 自己写的，同一种配置能从 0.85 飘到 0.55；
+// 新写入的记录会在落库时按 CVSS 重算并把原值存进 original_severity。
+// 这里只处理 original_severity 为空的旧记录，跑完即止、重复启动无副作用。
+func (s *Server) recomputeLegacySeverity() {
+	n, err := s.m.pg.RecomputeLegacySeverity(context.Background())
+	if err != nil {
+		log.Printf("[severity] 历史漏洞重算失败: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("[severity] 已按证据重算 %d 条历史漏洞等级", n)
+	}
 }

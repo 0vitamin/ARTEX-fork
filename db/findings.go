@@ -37,6 +37,13 @@ type DBFinding struct {
 	ConfidenceLabel  string
 	ConfidenceNote   string
 	ConfidenceJudged bool // 是否已被 validator 真正写回过(幂等哨兵)；false = 尚未评判
+	// 系统定级：Severity 存按 CVSS 3.1 从证据算出的等级，OriginalSeverity 存 worker 上报的原值。
+	// SeverityMissing 是「想升级还缺哪些证据」，页面直接展示，不做二次推断。
+	OriginalSeverity string
+	SeverityReason   string
+	CVSSScore        float64
+	CVSSVector       string
+	SeverityMissing  []string
 	// 报告撰写生命周期状态(独立于 Status)：none/writing/paused/done。
 	ReportState      string
 	ReportStartedAt  *time.Time
@@ -199,7 +206,9 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	       COALESCE(f.confidence_score, 1.0), COALESCE(f.confidence_label, 'sufficient'), COALESCE(f.confidence_note, ''), COALESCE(f.confidence_judged, false),
 	       COALESCE(f.report_state, 'none'), f.report_started_at, COALESCE(f.report_session_key, ''),
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+	       COALESCE(f.original_severity, ''), COALESCE(f.severity_reason, ''), COALESCE(f.cvss_score, 0),
+	       COALESCE(f.cvss_vector, ''), COALESCE(f.severity_missing::text, '[]')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -210,14 +219,16 @@ func scanFindings(rows interface {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON string
+		var aidsJSON, missingJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
 			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
-			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount); err != nil {
+			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount,
+			&f.OriginalSeverity, &f.SeverityReason, &f.CVSSScore, &f.CVSSVector, &missingJSON); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		_ = json.Unmarshal([]byte(missingJSON), &f.SeverityMissing)
 		out = append(out, f)
 	}
 	return out, rows.Err()

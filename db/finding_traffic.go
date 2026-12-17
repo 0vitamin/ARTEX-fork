@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/notify"
+	"github.com/Autumn-27/artex/severity"
 )
 
 var (
@@ -335,6 +336,13 @@ type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
 	Traffic   *FindingTraffic `json:"traffic"`
+	// 系统是按证据重算的等级，不是调用方传进来的那个；两者都返回，便于调用方判断是否被下调。
+	Severity         string   `json:"severity"`
+	OriginalSeverity string   `json:"original_severity"`
+	CVSSScore        float64  `json:"cvss_score"`
+	CVSSVector       string   `json:"cvss_vector"`
+	SeverityMissing  []string `json:"severity_missing,omitempty"`
+	SeverityReason   string   `json:"severity_reason,omitempty"`
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -361,8 +369,27 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
-	out := &RecordedFinding{}
+	// 系统定级：等级不归上报方（AI）管，归证据管。从上报表述里抽 CVSS 指标算分，
+	// 算出来的等级写进 severity，上报原值原样存进 original_severity 供人工回退。
+	oriSeverity := in.Severity
+	inf := severity.Infer(in.VulnClass, in.Name, in.Evidence+"\n"+in.Summary, in.Severity)
+	sev := string(inf.Level)
+	if sev == "" || sev == "none" {
+		sev = "low" // 无法归类时给最低可见档，不写空值，避免前端拿不到等级
+	}
+	missingJSON, _ := json.Marshal(inf.Missing)
+	if inf.Missing == nil {
+		missingJSON = []byte("[]")
+	}
+	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": sev, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	out := &RecordedFinding{
+		Severity:         sev,
+		OriginalSeverity: oriSeverity,
+		CVSSScore:        inf.Score,
+		CVSSVector:       inf.Vector.String(),
+		SeverityMissing:  inf.Missing,
+		SeverityReason:   strings.Join(inf.Reasons, "；"),
+	}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
 		return nil, err
@@ -382,8 +409,11 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,
+		original_severity,severity_reason,cvss_score,cvss_vector,severity_missing)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+		in.TaskID, out.NodeID, in.VulnClass, in.Name, sev, in.Summary, in.Evidence, in.Worker, string(raw),
+		oriSeverity, strings.Join(inf.Reasons, "；"), inf.Score, inf.Vector.String(), string(missingJSON)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -395,7 +425,7 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 		TaskID:    in.TaskID,
 		VulnClass: in.VulnClass,
 		Name:      in.Name,
-		Severity:  in.Severity,
+		Severity:  sev,
 		Summary:   in.Summary,
 		AssetIDs:  assets,
 	})

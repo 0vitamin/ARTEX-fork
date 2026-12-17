@@ -487,13 +487,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
 		if meta, ok := findingMeta[n.ID]; ok {
-			m["triage_status"] = meta.Status       // 处置状态(pending/in_progress/...)
-			m["finding_id"] = meta.ID              // 独立漏洞记录 ID
+			m["triage_status"] = meta.Status // 处置状态(pending/in_progress/...)
+			m["finding_id"] = meta.ID        // 独立漏洞记录 ID
 			if meta.ConfidenceLabel != "" {
 				m["confidence"] = map[string]any{"score": meta.ConfidenceScore, "label": meta.ConfidenceLabel}
 			}
 		}
-	findingList = append(findingList, m)
+		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
 	// 状态分流规则：代码固定注入，每轮随态势给 planner，不依赖可编辑提示词
@@ -1280,7 +1280,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
-		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
+		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("你判断的等级（critical|high|medium|low）。仅作参考：系统会按证据里的实际影响重算 CVSS 3.1 等级，返回的 severity / severity_missing 才是最终结果；想拿到高危就补齐证据，不要靠标等级。"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
@@ -1310,6 +1310,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
 			return actool.Errorf("evidence_hint_id 必须为有效的提示节点 ID；无交接提示时省略"), nil
+		}
+		// 证据卫生门禁：证据里出现 TUN 虚拟网段 / 内网 / 保留段地址且无任何公网 IP 时，
+		// 直接拒绝登记。这类地址不能证明目标服务器，写进报告等于自曝本机网络环境。
+		ipWarns := zeroIPIssues
+		if block, warns := ValidateEvidenceIPs(a.Evidence + "\n" + a.Summary); block != "" {
+			return actool.Errorf(block), nil
+		} else if len(warns) > 0 {
+			ipWarns = warns
 		}
 		refs, err := t.findingRefsFromHint(pid(a.EvidenceHintID), a.TrafficRefs)
 		if err != nil {
@@ -1344,15 +1352,38 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			EvidenceStatus     string            `json:"evidence_status"`
+			EvidenceNote       string            `json:"evidence_note,omitempty"`
+			EvidenceIPWarnings []EvidenceIPIssue `json:"evidence_ip_warnings,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceIPWarnings: ipWarns}
+		if len(ipWarns) > 0 {
+			var parts []string
+			for _, w := range ipWarns {
+				parts = append(parts, fmt.Sprintf("%s（%s）", w.IP, w.Reason))
+			}
+			result.EvidenceNote = "证据里混入了不能作为目标证明的地址：" + strings.Join(parts, "、") +
+				"。公网 IP 已足够，但这些地址请从证据里删掉，别写进报告。"
+		}
+		if recorded.OriginalSeverity != "" && recorded.OriginalSeverity != recorded.Severity {
+			msg := fmt.Sprintf("系统按证据重算等级：%s → %s（CVSS %.1f）", recorded.OriginalSeverity, recorded.Severity, recorded.CVSSScore)
+			if len(recorded.SeverityMissing) > 0 {
+				msg += "；要升级还缺：" + strings.Join(recorded.SeverityMissing, "、")
+			}
+			if result.EvidenceNote != "" {
+				result.EvidenceNote += " "
+			}
+			result.EvidenceNote += msg + "。"
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
-			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
+			note := "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
 			if !findingTrafficBindingEnabled() {
-				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
+				note = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
 			}
+			if result.EvidenceNote != "" { // IP 警告别被覆盖
+				note = result.EvidenceNote + " " + note
+			}
+			result.EvidenceNote = note
 		}
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil

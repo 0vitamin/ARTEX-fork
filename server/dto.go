@@ -320,6 +320,13 @@ type FindingDTO struct {
 	ConfidenceLabel  string  `json:"confidence_label"` // sufficient | questionable | low | likely_false
 	ConfidenceNote   string  `json:"confidence_note"`
 	ConfidenceJudged bool    `json:"confidence_judged"` // false = validator 尚未写回，此时 score/label 只是列默认值
+	// 系统定级：Severity 是按证据算出来的等级，OriginalSeverity 是上报原值。
+	// SeverityReason / SeverityMissing 说明为什么是这个等级、缺什么才能升级。
+	OriginalSeverity string   `json:"original_severity,omitempty"`
+	SeverityReason   string   `json:"severity_reason,omitempty"`
+	CVSSScore        float64  `json:"cvss_score,omitempty"`
+	CVSSVector       string   `json:"cvss_vector,omitempty"`
+	SeverityMissing  []string `json:"severity_missing,omitempty"`
 	// 报告撰写生命周期状态（独立于 status）：none/writing/paused/done。
 	ReportState     string `json:"report_state,omitempty"`
 	ReportStartedAt string `json:"report_started_at,omitempty"`
@@ -456,19 +463,24 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
-		VulnClass:       f.VulnClass,
-		Name:            f.Name,
-		Severity:        f.Severity,
-		Status:          status,
-		Summary:         f.Summary,
-		Evidence:        f.Evidence,
-		Report:          f.Report,
-		TS:              rfc3339(f.CreatedAt),
+		VulnClass:        f.VulnClass,
+		Name:             f.Name,
+		Severity:         f.Severity,
+		Status:           status,
+		Summary:          f.Summary,
+		Evidence:         f.Evidence,
+		Report:           f.Report,
+		TS:               rfc3339(f.CreatedAt),
 		ConfidenceScore:  f.ConfidenceScore,
 		ConfidenceLabel:  f.ConfidenceLabel,
 		ConfidenceNote:   f.ConfidenceNote,
 		ConfidenceJudged: f.ConfidenceJudged,
-		ReportState:     f.ReportState,
+		OriginalSeverity: f.OriginalSeverity,
+		SeverityReason:   f.SeverityReason,
+		CVSSScore:        f.CVSSScore,
+		CVSSVector:       f.CVSSVector,
+		SeverityMissing:  f.SeverityMissing,
+		ReportState:      f.ReportState,
 	}
 	if f.ReportStartedAt != nil {
 		d.ReportStartedAt = rfc3339(*f.ReportStartedAt)

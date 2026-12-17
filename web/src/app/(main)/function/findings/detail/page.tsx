@@ -28,6 +28,12 @@ import type { Finding, FindingStatus, Severity } from "@/lib/types";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
+const SEVERITY_LABEL: Record<string, string> = {
+  critical: "严重",
+  high: "高危",
+  medium: "中危",
+  low: "低危",
+};
 const FINDING_STATUSES: FindingStatus[] = [
   "pending",
   "in_progress",
@@ -342,6 +348,59 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
+              {/* 定级依据：severity 按证据算出来，不是谁拍的；原值保留、缺什么写清楚 */}
+              {(finding.cvss_score || finding.severity_reason || (finding.severity_missing?.length ?? 0) > 0) && (
+                <Card>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+                    <CardTitle className="text-sm">定级依据 · CVSS 3.1</CardTitle>
+                    <div className="flex items-center gap-2">
+                      {typeof finding.cvss_score === "number" && finding.cvss_score > 0 && (
+                        <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                          {finding.cvss_score.toFixed(1)} 分
+                        </span>
+                      )}
+                      <StatusBadge domain="severity" value={finding.severity} dot />
+                    </div>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2.5">
+                    {finding.original_severity && finding.original_severity !== finding.severity && (
+                      <Alert>
+                        <AlertDescription>
+                          上报时判为「{SEVERITY_LABEL[finding.original_severity] ?? finding.original_severity}」，
+                          按证据实算已降为「{SEVERITY_LABEL[finding.severity] ?? finding.severity}」。
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {finding.severity_reason && (
+                      <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
+                        {finding.severity_reason
+                          .split("；")
+                          .filter(Boolean)
+                          .map((r, i) => (
+                            <li key={i}>· {r}</li>
+                          ))}
+                      </ul>
+                    )}
+                    {(finding.severity_missing?.length ?? 0) > 0 && (
+                      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+                        <p className="mb-1 text-xs font-medium text-amber-600 dark:text-amber-400">
+                          想升级还缺这些证据
+                        </p>
+                        <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+                          {finding.severity_missing!.map((m, i) => (
+                            <li key={i}>· {m}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {finding.cvss_vector && (
+                      <code className="break-all rounded bg-muted px-2 py-1 font-mono text-[11px] text-muted-foreground">
+                        {finding.cvss_vector}
+                      </code>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
               {/* 前置评判置信：AI 证据评估，非定论；低置信只提示人工复核，不改等级/不判误报 */}
               {finding.confidence_judged && (
                 <Card>
