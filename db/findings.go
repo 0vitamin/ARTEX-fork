@@ -215,6 +215,33 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(f.cvss_vector, ''), COALESCE(f.severity_missing::text, '[]'),
 	       COALESCE(f.dedup_key, ''), f.canonical_id, COALESCE(f.needs_chain, false)`
 
+// scanFindingRow materializes one row selected via findingSelectCols.
+// withReport=true 时额外读末尾的 COALESCE(f.report,'')。
+// 所有查询必须走这里——之前三处手写 Scan 各自维护列顺序，加列时漏改一处就
+// 会让整个详情页/导出报 "expected N destination arguments"，前端只显示"未找到"。
+func scanFindingRow(sc interface{ Scan(...any) error }, withReport bool) (*DBFinding, error) {
+	f := &DBFinding{}
+	var aidsJSON, missingJSON string
+	dest := []any{
+		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
+		&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
+		&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount,
+		&f.OriginalSeverity, &f.SeverityReason, &f.CVSSScore, &f.CVSSVector, &missingJSON,
+		&f.DedupKey, &f.CanonicalID, &f.NeedsChain,
+	}
+	if withReport {
+		dest = append(dest, &f.Report)
+	}
+	if err := sc.Scan(dest...); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	_ = json.Unmarshal([]byte(missingJSON), &f.SeverityMissing)
+	return f, nil
+}
+
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
 	Next() bool
@@ -223,18 +250,10 @@ func scanFindings(rows interface {
 }) ([]*DBFinding, error) {
 	var out []*DBFinding
 	for rows.Next() {
-		f := &DBFinding{}
-		var aidsJSON, missingJSON string
-		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
-			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount,
-			&f.OriginalSeverity, &f.SeverityReason, &f.CVSSScore, &f.CVSSVector, &missingJSON,
-			&f.DedupKey, &f.CanonicalID, &f.NeedsChain); err != nil {
+		f, err := scanFindingRow(rows, false)
+		if err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		_ = json.Unmarshal([]byte(missingJSON), &f.SeverityMissing)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -781,16 +800,10 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 
 	var out []*DBFinding
 	for rows.Next() {
-		f := &DBFinding{}
-		var aidsJSON string
-		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-			&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
-			&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report); err != nil {
+		f, err := scanFindingRow(rows, true)
+		if err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -907,24 +920,17 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 // full Markdown report), or nil when no row has that id. Unlike the list queries
 // it also selects `report` — that column is only needed on the detail page.
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
-	f := &DBFinding{}
-	var aidsJSON string
-	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
+	row := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
-		WHERE f.id = $1`, id).Scan(
-		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion,
-		&f.ConfidenceScore, &f.ConfidenceLabel, &f.ConfidenceNote, &f.ConfidenceJudged,
-		&f.ReportState, &f.ReportStartedAt, &f.ReportSessionKey, &f.TrafficCount, &f.Report)
+		WHERE f.id = $1`, id)
+	f, err := scanFindingRow(row, true)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	return f, nil
 }
 
