@@ -1101,6 +1101,35 @@ func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
 	return d.setFindingCol(id, "severity", "severity", severity)
 }
 
+// SetFindingSeverityFull 一次写完定级相关的全部字段：等级、CVSS 分数与向量、
+// 缺项清单、判定依据，并同步 node payload 的 severity。
+//
+// 为什么必须一起改：validator 交叉校验判定「实际影响未验证」时，光把 severity 降下来
+// 而把旧的 cvss_score / cvss_vector 留在库里，页面就会出现「等级=中危、分数=7.5」这种
+// 自打脸的组合，比不降还糟。宁可整组一起写，也不留半截。
+func (d *DB) SetFindingSeverityFull(id int64, severity string, score float64, vector, reason string, missing []string) (int64, error) {
+	missJSON, _ := json.Marshal(missing)
+	if missing == nil {
+		missJSON = []byte("[]")
+	}
+	var nodeID *int64
+	err := d.QueryRow(`UPDATE findings SET severity=$1, cvss_score=$2, cvss_vector=$3,
+		severity_reason=$4, severity_missing=$5 WHERE id=$6 RETURNING node_id`,
+		severity, score, vector, reason, string(missJSON), id).Scan(&nodeID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if nodeID != nil {
+		_, _ = d.Exec(`UPDATE exploration_nodes
+			SET payload = jsonb_set(payload, '{severity}', to_jsonb($1::text))
+			WHERE id = $2`, severity, *nodeID)
+	}
+	return 1, nil
+}
+
 // SetFindingName updates one finding's 漏洞名称 (+ node payload sync). Empty name is
 // allowed — the frontend falls back to the vuln class for display.
 func (d *DB) SetFindingName(id int64, name string) (int64, error) {

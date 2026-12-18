@@ -520,11 +520,25 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			// 交叉校验：勾了「实际影响已验证」，但证据原文里找不到支撑数据 → 强制改判。
 			// 这一步专治"把『能』当成『已经』"——报告里写着跨源读了数据，实际没带 Cookie。
 			var conflicts []string
+			// fixSeverity 非空表示「冲突成立且当前等级与证据对不上」，需要在写回评判后
+			// 把等级整组下调到证据能支撑的那一档。
+			//
+			// 为什么必须真降：只把 impact_verified 记成 false、等级仍挂高危，报告里就会同时
+			// 出现「高危」和「实际影响未验证」，审核员一眼看出自相矛盾。等级和依据必须是
+			// 同一份证据推出来的，对不上就按证据改。
+			var fixSeverity *severity.Inference
+			var prevSeverity string
 			if f, ferr := s.m.pg.GetFinding(id); ferr == nil && f != nil && a.Checks["impact_verified"] {
-				inf := severity.Infer(f.VulnClass, f.Name, f.Evidence+"\n"+f.Summary, f.Severity)
+				// aiSeverity 传 worker 上报的原值：f.Severity 已经是系统算出来的等级，
+				// 拿它当「上报值」对照会把自己和自己比，只会产出无意义的原因行。
+				inf := severity.Infer(f.VulnClass, f.Name, f.Evidence+"\n"+f.Summary, f.OriginalSeverity)
 				if len(inf.Missing) > 0 {
 					a.Checks["impact_verified"] = false
 					conflicts = append(conflicts, "证据原文里找不到支撑「实际影响已验证」的数据（缺："+strings.Join(inf.Missing, "、")+"），此项已强制记为未验证")
+					if f.Severity != string(inf.Level) {
+						fixSeverity = &inf
+						prevSeverity = f.Severity
+					}
 				}
 			}
 
@@ -563,6 +577,16 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			if !written {
 				return actool.Text(fmt.Sprintf("finding %d 已有评判记录，跳过重复写回（幂等）", id)), nil
 			}
+			// 冲突成立 → 按证据把等级整组降到能支撑的档位（连分数/向量/缺项一起写，
+			// 不留「等级中危、分数还挂着高危值」的半截状态）。失败只记日志，不阻断报告流程。
+			if newSev, reason, ok := severityDowngradeTarget(prevSeverity, fixSeverity); ok {
+				if n, e := s.m.pg.SetFindingSeverityFull(id, newSev, fixSeverity.Score, fixSeverity.Vector.String(), reason, fixSeverity.Missing); e != nil || n == 0 {
+					log.Printf("[validator] finding %d 降档落库失败: n=%d err=%v", id, n, e)
+				} else {
+					conflicts = append(conflicts, "等级已按证据从 "+prevSeverity+" 调整为 "+newSev)
+				}
+			}
+
 			nodeID, taskID, nerr := s.m.pg.FindingNodeInfo(id)
 			if nerr != nil {
 				return actool.Text(fmt.Sprintf("finding %d 评判已保存：%d/%d 项成立（score=%.2f label=%s，但反查 node_id 失败，报告可能无法生成：%v）", id, checked, len(checkKeys), score, label, nerr)), nil
@@ -572,7 +596,7 @@ func (s *Server) toolRecordFindingVerdict() actool.CoreTool {
 			if _, ew := s.m.pg.StartReportWriting(id, ""); ew != nil {
 				log.Printf("[report-state] mark writing for finding %d failed: %v", id, ew)
 			}
-			out := fmt.Sprintf("finding %d 评判已保存：%d/%d 项成立（score=%.2f label=%s；severity 未改动；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
+			out := fmt.Sprintf("finding %d 评判已保存：%d/%d 项成立（score=%.2f label=%s；误报裁决留给用户）。finding_node_id=%d task_id=%d —— reporter 请用 finding_node_id 写报告，独立 finding_id=%d 读流量。",
 				id, checked, len(checkKeys), score, label, nodeID, taskID, id)
 			for _, c := range conflicts {
 				out += " ⚠️ " + c + "。"

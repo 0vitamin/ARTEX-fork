@@ -112,10 +112,10 @@ func TestInfer_AuthzWithoutData(t *testing.T) {
 func TestInfer_AuthzWithOthersData(t *testing.T) {
 	in := Infer("水平越权", "", `GET /api/user/9999
 {"uid":9999,"phone":"13900001111","balance":88.5}`, "high")
-	// 越权读到他人数据：CVSS 6.8（需要账号 → PR:L），公式算就是中危。
-	// SRC 业务口径常上调高危，那是人工判断；代码只把技术分算准并在 reasons 里提示。
-	if in.Level != LevelMedium || in.Score < 6.0 {
-		t.Fatalf("拿到他人数据应为 medium 6.8 档，得到 %s（%.1f）", in.Level, in.Score)
+	// 同一后台内 A 看 B 的数据：PR 按是否需登录、S 按是否跨租户。
+	// 不需要登录态（未授权）→ PR:N、S:U、C:H = 7.5 高危；需登录态的越权才落回 6.x。
+	if in.Level.Rank() < LevelHigh.Rank() || in.Score < 7.0 {
+		t.Fatalf("未授权读到他人数据应为 high 7.5 档，得到 %s（%.1f）%s", in.Level, in.Score, in.Vector.String())
 	}
 }
 
