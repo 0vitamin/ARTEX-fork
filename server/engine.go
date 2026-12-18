@@ -882,6 +882,17 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			// 拒答（或其它不可恢复的规划失败）不能静默吞掉：以前这里只打一行日志，
+			// 任务继续挂着 running，前端永远停在「无法规划这一轮」，没人知道是模型拒答。
+			// 现在链路是：识别拒答 → 脱敏重试 1 次 → 仍拒则走确定性兜底（不经 LLM 直接
+			// 按覆盖矩阵派意图）。能走到这里说明连兜底也派不出去了（资产拦截 / 兜底达
+			// 上限 / 存储错误），必须让人看见根因。不直接把任务标终态——拒答可能是暂时的。
+			if agent.IsProviderRefusalError(err) {
+				e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+					Summary: "模型拒答，且确定性兜底未能派发（可能是资产命中拦截规则、兜底次数已达上限，" +
+						"或覆盖矩阵已全部覆盖）。任务未标记结束，可排查后继续。"})
+				log.Printf("[planner] task %s ⚠ 模型拒答且兜底未生效: %v", t.ID, err)
+			}
 		case met:
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。

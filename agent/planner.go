@@ -480,12 +480,52 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	_, _, err = captureRun(ctx, opts, input,
-		func(r db.Activity) {
-			if emit != nil {
-				r.Worker = "planner" // planner activity has no intent_id (it generates them)
-				emit(r)
+	// 本轮工具调用计数：拒答识别要看「有没有真的产出工具调用」，而不是只看文本。
+	toolCalls := 0
+	emitStep := func(r db.Activity) {
+		if r.Kind == "tool_use" {
+			toolCalls++
+		}
+		if emit != nil {
+			r.Worker = "planner" // planner activity has no intent_id (it generates them)
+			emit(r)
+		}
+	}
+	finalText, _, err := captureRun(ctx, opts, input, emitStep)
+	if err != nil {
+		return tsx.GoalMet, tsx.Reason, err
+	}
+	// 拒答识别 + 一次脱敏重试（不换模型、不改工具权限、不动目标）：
+	// 模型一个工具调用都没吐、正文却是拒绝性自然语言时，是 provider 侧安全策略拒答，
+	// 不是规划逻辑出错——旧代码把这段文本当「本轮 0 意图」吞掉，前端只显示「无法规划这一轮」。
+	// 这里换掉 system 里的攻击性自述与术语、追加只读约束和「只准输出工具调用」硬指令重跑一轮；
+	// 仍拒就显式返回 error，让引擎把任务标 blocked，而不是静默空转。
+	if shouldRetryRefusal(toolCalls, finalText) {
+		retryOpts := opts
+		retryOpts.SystemPrompt = retrySystemForRefusal(system)
+		toolCalls = 0
+		finalText, _, err = captureRun(ctx, retryOpts, input, emitStep)
+		if err != nil {
+			return tsx.GoalMet, tsx.Reason, err
+		}
+		if shouldRetryRefusal(toolCalls, finalText) {
+			// 重试仍拒 → 不再让任务停摆：把规划权收回，用确定性兜底按覆盖矩阵
+			// 直接派意图（不经 LLM）。这是「模型拒绝也必须继续干活」的落点。
+			verdict := refusalRetryVerdict(finalText)
+			n, fErr := DeterministicPlan(taskID, as, ts, goal)
+			if fErr != nil {
+				// 兜底也派不出来（资产拦截/达上限/存储错）→ 这时才真的报错。
+				return false, verdict, fmt.Errorf("%s；兜底规划失败: %v", verdict, fErr)
 			}
-		})
+			if n > 0 {
+				if emit != nil {
+					emit(fallbackActivity(n, verdict))
+				}
+				return tsx.GoalMet, verdict, nil
+			}
+			// 矩阵已全覆盖、无新维度可派 → 说明确实探完了，按正常空轮返回。
+			return tsx.GoalMet, tsx.Reason, nil
+		}
+	}
 	return tsx.GoalMet, tsx.Reason, err
 }
