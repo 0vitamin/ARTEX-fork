@@ -1156,6 +1156,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
+	} else if state == "blocked" && agent.IsProviderRefusalError(err) {
+		// worker 被模型拒答：意图标 blocked 并带专用原因，前端可见、规划者据此换角度，
+		// 而不是像以前那样把「模型啥也没干」当成 done 永久跳过这条方向。
+		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedProviderRefusal)
+		e.emitActivity(t, db.Activity{Worker: name, NodeID: &intent.ID, Kind: "text",
+			Summary: "worker 被模型拒答：该意图未执行（已脱敏重试 1 次仍拒），已标 blocked，可由规划者换角度重派。"})
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)

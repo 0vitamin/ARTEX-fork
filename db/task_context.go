@@ -10,6 +10,10 @@ import (
 
 const IntentBlockedLLMQuota = "llm_quota_exhausted"
 
+// IntentBlockedProviderRefusal：worker 被模型拒答、全程没产出任何工具调用。
+// 与 quota 区分开——quota 换链路能救，拒答换链路也没用，规划者应换角度或走确定性兜底。
+const IntentBlockedProviderRefusal = "provider_refusal"
+
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.
 type TaskLLMProfile struct {
 	ProfileID   int64      `json:"profile_id"`

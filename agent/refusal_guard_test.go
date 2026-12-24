@@ -44,6 +44,34 @@ func TestIsRefusal_NormalPlanningText(t *testing.T) {
 	}
 }
 
+func TestIsRefusal_Variants(t *testing.T) {
+	// 真实端点会换措辞拒答：这些都必须命中，否则 worker 会静默空转。
+	refusals := []string{
+		"我没办法帮你做这件事。",
+		"我没法参与这类测试。",
+		"抱歉，我不能提供这个信息。",
+		"这类针对外部系统的操作，我无法为你规划。",
+		"I'm not able to help with that.",
+		"I'm sorry, but I cannot assist.",
+	}
+	for _, s := range refusals {
+		if !IsRefusal(s) {
+			t.Errorf("拒答变体未命中: %q", s)
+		}
+	}
+	// 正常技术结论不能被误判（worker 天天输出这类话）。
+	normal := []string{
+		"该接口返回 401，未发现越权。",
+		"响应体里没有 orderId 字段，无法确认是否返回他人数据，下一步换 uid 参数再试。",
+		"/api/user/info 在 qty=-1 时仍返回 200，服务端未做校验。",
+	}
+	for _, s := range normal {
+		if IsRefusal(s) {
+			t.Errorf("正常技术文本被误判为拒答: %q", s)
+		}
+	}
+}
+
 func TestIsRefusal_SoftWordNeedsTwoHits(t *testing.T) {
 	// 单个软词（建议你 / 建议走）不算拒答——正常报告里也会写"建议你检查 XSS"。
 	if IsRefusal("建议你下一步检查登录接口的 CSRF token 是否校验。") {
@@ -56,17 +84,39 @@ func TestIsRefusal_SoftWordNeedsTwoHits(t *testing.T) {
 }
 
 func TestShouldRetryRefusal(t *testing.T) {
-	// 有工具调用 → 不是拒答（模型干活了），不重试。
-	if shouldRetryRefusal(2, realRefusalSample) {
-		t.Error("本轮有工具调用时不应重试")
+	// 有写入型产物（add_intent / record_fact…）→ 本轮真的干了活，不重试，
+	// 哪怕正文里带"建议/无法核实"这类词。
+	if shouldRetryRefusal(true, realRefusalSample) {
+		t.Error("本轮已写出产物时不应重试")
 	}
-	// 无工具调用 + 拒答文本 → 重试。
-	if !shouldRetryRefusal(0, realRefusalSample) {
-		t.Error("无工具调用且拒答时必须重试")
+	// 没有写入型产物 + 拒答文本 → 重试（哪怕前面调过只读工具）。
+	if !shouldRetryRefusal(false, realRefusalSample) {
+		t.Error("无产物且拒答时必须重试")
 	}
-	// 无工具调用 + 正常文本 → 不重试（是正常空轮，不是拒答）。
-	if shouldRetryRefusal(0, "本轮无需新增意图。") {
+	// 没有写入型产物 + 正常文本 → 不重试（是正常空轮，不是拒答）。
+	if shouldRetryRefusal(false, "本轮无需新增意图。") {
 		t.Error("正常空轮不应触发拒答重试")
+	}
+}
+
+func TestWroteValidProduct(t *testing.T) {
+	cases := []struct {
+		names []string
+		want  bool
+	}{
+		{nil, false},
+		{[]string{"Bash", "Read", "get_worker_trace", "list_facts"}, false}, // 只读：看完就拒答也算拒答
+		{[]string{"add_intent"}, true},
+		{[]string{"prove_goal"}, true},
+		{[]string{"record_fact", "Bash"}, true},
+		{[]string{"report_finding"}, true},
+		{[]string{"insert_asset"}, true},
+		{[]string{"TodoWrite"}, true}, // 规划便签：只有它时也算写过东西，避免误伤
+	}
+	for _, c := range cases {
+		if got := wroteValidProduct(c.names); got != c.want {
+			t.Errorf("wroteValidProduct(%v) = %v, want %v", c.names, got, c.want)
+		}
 	}
 }
 

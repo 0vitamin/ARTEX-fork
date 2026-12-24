@@ -4,6 +4,38 @@
 
 ## [Unreleased]
 
+## [0.3.32] - 2026-12-24
+
+### 修复
+
+#### 模型拒答被静默吞掉
+
+- **worker 侧原本完全没有拒答处理**：模型语义级拒答时 `captureRun` 返回 `err=nil`、写入计数全 0，
+  engine 把意图当「已完成」标 `done`，该方向被永久跳过——表现是前端一切正常，最后零漏洞。
+  现在 worker 识别拒答后会脱敏重试一轮，仍拒则返回 `provider 拒答：` 错误，
+  意图落 `blocked` + `blocked_reason=provider_refusal`，不再冒充完成。
+- **拒答判据从「调了几个工具」改为「有没有写出写入型产物」**：模型常先调只读工具
+  （`get_worker_trace`/`list_facts`）再拒答，旧判据只数工具调用会把这种当成干了活。
+  新增 `wroteValidProduct`，只认 `intent/fact/finding/goal/asset/scope`，排除只读前缀。
+
+### 新增
+
+#### 确定性兜底探针
+
+- `agent/playbook.go`：14 维只读探针（越权/IDOR/信息泄露/未授权接口/参数篡改等），
+  兜底意图自动注入可直接照抄的 curl 命令，避免弱模型「想不出 payload」再次空转。
+- `agent/refusal_guard.go`：中英文拒答词表扩充，新增 `TestIsRefusal_Variants` 覆盖变体。
+
+### 变更
+
+- planner 的 `toolCalls` 计数改为 `toolNames` 采集，重试条件改用 `wroteValidProduct`。
+- `db.IntentBlockedProviderRefusal` 与 `IntentBlockedLLMQuota` 分开：后者换链路可救，前者换链路无用。
+
+### 已知问题
+
+- 兜底探针目前只注入到 worker 的 system prompt（`agent/worker.go:404`），执行者仍是模型。
+  模型若连照抄都不做，结果依旧是零漏洞——只是原因可见。彻底解决需 Go 侧确定性执行器。
+
 ## [0.3.15] - 2026-10-07
 
 ### 拦截

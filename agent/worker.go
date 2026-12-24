@@ -399,6 +399,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
+	// 兜底意图（模型拒答后由 DeterministicPlan 派发的通用维度）额外挂一段可直接照抄的
+	// 只读探针脚本：模型弱/想不出 payload 时，照跑命令即可产出差异证据。
+	sysBody += renderLanePlaybook(intent)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
@@ -476,7 +479,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
 	intentID := intent.ID
+	// 本轮工具名序列：拒答判定要区分「只读看了一下就拒答」与「真的写回了产物」。
+	toolNames := make([]string, 0, 16)
 	emitWrap := func(r db.Activity) {
+		if r.Kind == "tool_use" {
+			toolNames = append(toolNames, r.Tool)
+		}
 		if emit != nil {
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)
@@ -530,6 +538,31 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	finalText, reason, err := captureRunSession(ctx, s, input, emitWrap)
+
+	// 拒答识别 + 一次脱敏重试（worker 侧）。
+	//
+	// 这是「任务跑完一个漏洞都没有」的主因：worker 才是真正发请求、拿证据、写
+	// report_finding 的角色。端点若拒答，run 会正常结束（err=nil、写回 0），旧代码
+	// 把它当成「这条意图做完了」→ 标 done → 该方向永久跳过 → 全任务零产出。
+	// 现在：无写入 + 文本像拒答 → 换脱敏 system、用干净会话重跑一轮；仍拒就返回
+	// refusal 错误，让 engine 把意图标 blocked（可重试）而不是 done，并在前端留痕。
+	if err == nil && ctx.Err() == nil && shouldRetryRefusal(wroteValidProduct(toolNames), finalText) {
+		if emit != nil {
+			emit(db.Activity{NodeID: &intentID, Worker: name, Kind: "text",
+				Summary: "worker 疑似被模型拒答（全程无工具调用、无写回），已脱敏重试 1 次。"})
+		}
+		retryOpts := opts
+		retryOpts.SystemPrompt = retrySystemForRefusal(system)
+		// 换独立 transcript 键：拒答文本留在历史里会强化下一轮的拒答倾向。
+		if retryOpts.Transcript != nil {
+			retryOpts.SessionID = opts.SessionID + "-retry"
+		}
+		toolNames = toolNames[:0]
+		finalText, reason, err = captureRun(ctx, retryOpts, refusalWorkerInput(input), emitWrap)
+		if err == nil && ctx.Err() == nil && shouldRetryRefusal(wroteValidProduct(toolNames), finalText) {
+			return reason, tsx.Writes(), refusalWorkerErr(intentID, finalText)
+		}
+	}
 	return reason, tsx.Writes(), err
 }

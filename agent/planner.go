@@ -480,11 +480,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
-	// 本轮工具调用计数：拒答识别要看「有没有真的产出工具调用」，而不是只看文本。
-	toolCalls := 0
+	// 本轮工具调用计数 + 是否已写出写入型产物：拒答判定的依据是「图里有没有东西」，
+	// 不是「调了几个工具」——只读工具调完再拒答同样算拒答。
+	toolNames := make([]string, 0, 8)
 	emitStep := func(r db.Activity) {
 		if r.Kind == "tool_use" {
-			toolCalls++
+			toolNames = append(toolNames, r.Tool)
 		}
 		if emit != nil {
 			r.Worker = "planner" // planner activity has no intent_id (it generates them)
@@ -500,15 +501,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 不是规划逻辑出错——旧代码把这段文本当「本轮 0 意图」吞掉，前端只显示「无法规划这一轮」。
 	// 这里换掉 system 里的攻击性自述与术语、追加只读约束和「只准输出工具调用」硬指令重跑一轮；
 	// 仍拒就显式返回 error，让引擎把任务标 blocked，而不是静默空转。
-	if shouldRetryRefusal(toolCalls, finalText) {
+	if shouldRetryRefusal(wroteValidProduct(toolNames), finalText) {
 		retryOpts := opts
 		retryOpts.SystemPrompt = retrySystemForRefusal(system)
-		toolCalls = 0
+		toolNames = toolNames[:0]
 		finalText, _, err = captureRun(ctx, retryOpts, input, emitStep)
 		if err != nil {
 			return tsx.GoalMet, tsx.Reason, err
 		}
-		if shouldRetryRefusal(toolCalls, finalText) {
+		if shouldRetryRefusal(wroteValidProduct(toolNames), finalText) {
 			// 重试仍拒 → 不再让任务停摆：把规划权收回，用确定性兜底按覆盖矩阵
 			// 直接派意图（不经 LLM）。这是「模型拒绝也必须继续干活」的落点。
 			verdict := refusalRetryVerdict(finalText)
